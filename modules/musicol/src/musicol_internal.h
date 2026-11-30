@@ -1,0 +1,184 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* musicol 模块内部共享声明。
+ * 服务线程是播放状态的唯一所有者：其他文件只通过命令、快照与访问函数
+ * 与它交互，不再直接引用服务内部的变量。 */
+#ifndef MUSICOL_INTERNAL_H
+#define MUSICOL_INTERNAL_H
+
+#include <rtthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <audio_mp3ctrl.h>
+#include <audio_server.h>
+
+#include "platform/epd_app.h"
+#include "platform/epd_i18n.h"
+#include "platform/epd_lock.h"
+#include "platform/epd_locale.h"
+#include "platform/mp3_ringbuffer.h"
+#include "app_service.h"
+#include "network.h"
+
+#include "epd_http_stream.h"
+
+unsigned long since_ms(rt_tick_t from);
+unsigned long musicol_ms(void);
+
+/* N0 uses one fixed public MP3 so the streaming path can be verified without
+ * playlist/backend work. The NetEase outer link answers 302 with a short-lived
+ * CDN URL, so it is resolved on the device before streaming. Plain HTTP is
+ * used on purpose: the CDN serves the same bytes without TLS, which removes
+ * the handshake stall seen on this link. */
+#define MUSICOL_PRIMARY_HOST "music.163.com"
+#define MUSICOL_PRIMARY_PATH "/song/media/outer/url?id=33894312.mp3"
+/* The HTTP transport selects plaintext from the port alone. */
+#define MUSICOL_PLAIN_PORT 80u
+#define MUSICOL_TLS_PORT 0u
+/* The outer link sometimes accepts the TCP connection and then never answers.
+ * A fresh connection usually gets through, so the whole resolve + stream
+ * sequence is retried a few times. */
+#define MUSICOL_ATTEMPTS 3u
+/* Once the decoder runs, a dropped body must not restart the song. Instead the
+ * request is repeated with "Range: bytes=<received>-" so the ring keeps its
+ * order and playback continues across a stalled or closed socket. The peer
+ * (phone tethering) suspends its data path when its screen turns off, which
+ * closes the stream every few minutes, so this budget is generous. */
+#define MUSICOL_RESUMES 30u
+#define MUSICOL_HOST_MAX 96
+#define MUSICOL_PATH_MAX 640
+#define MUSICOL_STACK 24576
+/* 服务线程负责 HTTP 取流与解码启动。app_service 的 worker_config
+ * 只接受 priority >= 20（小于 20 直接 -RT_EINVAL），所以这里取允许范围内的
+ * 最高值，与 wlan_app(20) 同级；main 为 19，无法再高。 */
+#define MUSICOL_PRIO_NET 20
+#define MUSICOL_PREBUFFER (MP3_RING_BUFFER_SIZE / 2)
+/* Consumption-driven pacing. Before playback starts the ring is filled to the
+ * prebuffer mark, but once the decoder runs the producer may only keep a
+ * shallow slice in flight: it parks at the high mark and resumes after the
+ * decoder has drained the ring to the low mark. A full 32K ring means the
+ * socket stays unread for ~2 s at a time, which a tethering peer sees as an
+ * idle link; staying between 10K and 20K keeps the transfers small and even
+ * while still leaving room for the decoder's 2K read and ring wrap-around. */
+#define MUSICOL_HIGH_WATER (20 * 1024)
+#define MUSICOL_LOW_WATER (10 * 1024)
+#define MUSICOL_WAIT_NETWORK_MS 10000
+#define MUSICOL_TAIL_WAIT_MS 30000
+
+typedef struct
+{
+    char host[MUSICOL_HOST_MAX];
+    char path[MUSICOL_PATH_MAX];
+    uint16_t port; /* MUSICOL_TLS_PORT = 443/TLS, MUSICOL_PLAIN_PORT = plaintext */
+} musicol_url_t;
+
+void url_set(musicol_url_t *url, const char *host, const char *path, uint16_t port);
+/* Accept the forms a redirect Location may use and keep its scheme: http goes
+ * to port 80 (plaintext), https to 443 (TLS). Anything else is unsupported. */
+bool url_from_location(musicol_url_t *url, const musicol_url_t *base,
+                       const char *location);
+bool ci_equal(const char *a, const char *b);
+
+enum
+{
+    MUSICOL_IDLE = 0,
+    MUSICOL_CONNECTING,
+    MUSICOL_PLAYING,
+    MUSICOL_ERROR,
+};
+
+enum
+{
+    MUSICOL_ERR_NONE = 0,
+    MUSICOL_ERR_NETWORK,
+    MUSICOL_ERR_HTTP,
+    MUSICOL_ERR_NO_LENGTH,
+    MUSICOL_ERR_MEMORY,
+    MUSICOL_ERR_AUDIO,
+};
+
+enum
+{
+    MUSICOL_CMD_PLAY = 1,
+    MUSICOL_CMD_STOP,
+};
+
+/* 服务发布的只读状态。revision 每次变化 +1，UI 只在它变化时重绘。 */
+typedef struct
+{
+    uint32_t revision;
+    int state;
+    int error;
+} musicol_snapshot_t;
+
+void musicol_snapshot_get(musicol_snapshot_t *out);
+/* 服务线程内记录错误/状态；会发布快照并请求 UI 刷新。 */
+void musicol_state_set(int state);
+void musicol_error_set(int error);
+/* 取流被取消：页面离开、用户停止或服务终止。HTTP 回调在服务线程上调用。 */
+bool musicol_cancelled(void);
+void musicol_abort(void);
+void musicol_play_end_set(void);
+/* UI 线程投递命令；返回 false 表示命令没有送达（服务未运行）。 */
+bool musicol_command(int command);
+
+typedef struct
+{
+    const epd_http_stream_response_t *response;
+    mp3ctrl_handle ctrl;
+    uint32_t content_length;
+    uint32_t received;
+    uint32_t underruns;
+    rt_tick_t first_tick;
+    bool started;
+    /* 回调里只置该标志：解码器改由服务主循环启动。 */
+    bool want_start;
+    bool waiting;
+    /* Set while the producer is parked at the high watermark waiting for the
+     * decoder to drain the ring down to the low watermark. */
+    bool pacing;
+    /* Set while requesting the remainder of a body already playing. */
+    bool resuming;
+} musicol_stream_t;
+
+bool stream_header(void *user, const char *name, const char *value);
+bool stream_cancelled(void *user);
+epd_http_stream_action_t stream_body(void *user, const unsigned char *data,
+                                     size_t size, bool *valid_data);
+
+typedef struct
+{
+    const epd_http_stream_response_t *response;
+    char location[MUSICOL_HOST_MAX + MUSICOL_PATH_MAX];
+    bool found;
+} musicol_probe_t;
+
+/* The transport delivers 3xx response headers to on_header, so a redirect can
+ * be read without any change to the shared HTTP core. */
+bool probe_header(void *user, const char *name, const char *value);
+epd_http_stream_action_t probe_body(void *user, const unsigned char *data, size_t size,
+                                    bool *valid_data);
+/* Resolve the redirect of a source URL into its final HTTPS target. */
+bool resolve_redirect(const musicol_url_t *source, musicol_url_t *target);
+bool stream_url(const musicol_url_t *url, musicol_stream_t *stream,
+                epd_http_stream_response_t *response);
+
+int decoder_event(audio_server_callback_cmt_t command, void *userdata, uint32_t reserved);
+/* 解码器启动必须在 HTTP 回调之外调用（见服务主循环里的说明）。 */
+bool start_playback(musicol_stream_t *stream);
+
+/* UI 线程回调：按快照刷新页面；retire 在页面销毁前断开服务引用。 */
+void musicol_ui_update(void);
+void musicol_ui_retire(void);
+
+typedef struct
+{
+    lv_obj_t *screen, *back, *title, *track, *status, *play_button, *stop_button;
+    uint32_t locale_revision;
+    uint32_t shown_revision;
+} musicol_page_t;
+
+void root_message(gui_app_msg_type_t message, void *parameter);
+
+#endif

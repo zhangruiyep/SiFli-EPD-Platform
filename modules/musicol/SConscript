@@ -1,0 +1,16 @@
+from building import *
+from runtime_paths import configure
+
+import os
+
+configure(GetCurrentEnv())
+
+cwd = GetCurrentDir()
+http = os.path.join(cwd, '..', 'common', 'http')
+objects = DefineGroup('musicol', Glob('src/*.c'), depend=[''],
+                      CPPPATH=[cwd, http], CPPDEFINES=['BUILD_DLMODULE', 'HAVE_CCONFIG_H'])
+objects += SConscript(os.path.join(http, 'SConscript'),
+                      variant_dir=os.path.join(cwd, 'output', 'http'), duplicate=0)
+from i18n import add_module_resources
+objects = add_module_resources(objects, cwd)
+Return('objects')

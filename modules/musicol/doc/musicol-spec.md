@@ -1,0 +1,121 @@
+# musicol（在线音乐）设计说明
+
+- 状态：N0 可运行版本，ABI 2 / 应用版本 7，`background: true`
+- 目标板：`sf32lb57-epd-gyd7n6_hcpu`（684 × 1216）
+- 代码：`modules/musicol/`；平台支撑：`modules/common/http/`、`src/platform/mp3_ringbuffer.*`、`src/platform/epd_audio.c`
+- 开发过程与排查记录：同目录 `musicol-development-plan.md`、`musicol-online-music-plan.md`
+
+## 1. 目标与范围
+
+在墨水屏设备上打通「HTTP 流式下载 → MP3 ringbuffer → 边下边播」，用一首固定公网音频验证全链路。
+
+- 音频源：`music.163.com` 外链，设备侧解析 302 得到 CDN 地址，再用明文 HTTP（80）流式取流。
+- 只支持带 `Content-Length` 的音频：起播前必须以长度初始化解码器。
+- 断流后按 `Range: bytes=<received>-` 续传，不从头重播。
+- 非目标：歌单/搜索/账号、播放进度、音量、本地文件、多曲切换、TLS 优先。
+
+## 2. 页面与交互
+
+页面由 `musicol_ui.c` 构建：返回按钮、标题、曲目、状态、播放/停止两个按钮。
+
+| 操作 | 行为 |
+| --- | --- |
+| 播放 | `musicol_command(MUSICOL_CMD_PLAY)` 入队，立即发布 `CONNECTING`；服务已在连接/播放中则忽略 |
+| 停止 | `musicol_command(MUSICOL_CMD_STOP)`：不入队，置取消位 `s_stop`，进行中的取流尽快结束 |
+| 离开页面 | `ONSTOP` 时同样发停止并注销监听 |
+
+状态：`IDLE` / `CONNECTING` / `PLAYING` / `ERROR`；错误细分 `NETWORK`、`HTTP`、`NO_LENGTH`、`MEMORY`、`AUDIO`。中英文键表见 `i18n/strings.json`。
+
+事件监听：只订阅 `EPD_SERVICE_UI_SETTINGS`。`localize()` 先比较 `epd_locale_revision()`，语言未变时只补状态文本，绝不重排——`layout()` 里的 `lv_obj_set_style_*` 在 LVGL v9 不比较值、会无条件 invalidate 整屏，叠加 `EPD_SERVICE_UI_DISPLAY` 的帧完成回调会形成自持重绘并占满 EPIC（详见平台编码规则技能）。
+
+## 3. 线程模型与文件分工
+
+| 文件 | 职责 |
+| --- | --- |
+| `musicol.c` | `EPD_APP_DEFINE("musicol")`、`app_main` 注册页面消息 |
+| `musicol_service.c` | 后台服务：命令队列、状态快照、网络等待、播放主循环、重试/续传 |
+| `musicol_stream.c` | 取流回调：响应头校验、取消、ring 写入与 pacing |
+| `musicol_http.c` | 请求构造：302 探测回调、音频流请求（含 Range） |
+| `musicol_player.c` | 解码器：结束回调、`mp3ctrl_open_ringbuffer` + `mp3ctrl_play` |
+| `musicol_util.c` | 时钟、URL 解析、大小写不敏感比较、重定向解析 |
+| `musicol_ui.c` | 页面、布局、本地化、状态刷新、按钮事件 |
+
+线程：
+
+- UI 线程（main/LVGL，prio 19）：只读快照、发命令，不碰播放状态。
+- 服务线程：`epd_app_background.run`，prio 20（`MUSICOL_PRIO_NET`，app_service 允许的最高档），栈 24 KB（`MUSICOL_STACK`）。
+- HTTP 的 work/EPIC 与解码线程由平台/SDK 提供，应用不直接调度。
+
+数据流：
+
+1. UI 发 PLAY → 服务线程从 mq 取出 → `play_track()` 等待 `network_ready()`（上限 10 s）。
+2. `resolve_redirect()`：GET 外链只读响应头拿 `Location`，解析出 CDN host/port/path。
+3. `stream_url()`：GET CDN，`on_header` 校验 200/206 与 `Content-Length`，`on_body` 把字节写入 ring。
+4. 环内数据达到预缓冲（`MP3_RING_BUFFER_SIZE / 2`）或正文已收完 → 回调只置 `want_start` 并结束本次请求。
+5. 服务主循环在 HTTP 回调之外调 `start_playback()`（open + play），随后用 Range 续传剩余字节。
+6. 收满 `Content-Length` → `mp3_ring_buffer_set_eof(1)` → 最多等 30 s 让解码器放完 → `mp3ctrl_close()`。
+7. 发布 `IDLE` 或 `ERROR`，`s_busy = false`。
+
+## 4. 状态快照
+
+- `musicol_snapshot_t { revision, state, error }`，服务线程写、UI 线程读，`musicol_snapshot_get()` 在关中断区内整块复制。
+- `publish()` 只在 state/error 变化时 `revision + 1` 并 `epd_service_ui_request()`。
+- UI 侧 `shown_revision` 相同则跳过文本刷新；页面切到前台（`ONRESUME`）也会重新 `localize()`。
+
+## 5. 不变量与关键参数
+
+| 项 | 值 / 规则 | 原因 |
+| --- | --- | --- |
+| 解码器启动位置 | 只能在 HTTP 回调之外 | `on_body` 运行在 `perform` 的内存作用域内，SDK 建线程/申请内存会静默失败 |
+| 预缓冲 | 16 380 B（半个环，环 32 760 B） | 起播前不能把环写满，否则生产者等待无人释放的空间 |
+| 高/低水位 | 20 KB / 10 KB | 起播后生产者只在环内保留一层浅数据，避免对端把长静默识别为空闲链路 |
+| 未起播重试 | 最多 3 次（`MUSICOL_ATTEMPTS`） | 外链偶发只接 TCP 不响应；重试前 `eof + close` 旧解码器、`reset` 环、清空状态 |
+| 续传 | 最多 30 次（`MUSICOL_RESUMES`），要求 206 | 手机热点息屏会断开数据面，需跨断流续播 |
+| CDN URL 缓存 | 解析一次，403/404/无响应即作废 | 每次续传重新 302 会多 0.2–1.4 s 静默 |
+| 超时 | connect 10 s / first-data 15 s / idle 60 s / total 900 s | idle 放宽以跨过对端息屏静默；302 探测请求全部 6–8 s |
+| 尾部等待 | 30 s（`MUSICOL_TAIL_WAIT_MS`） | 等解码器把环内余量放完再 close |
+| ring 内存 | 32 760 B，首次播放按需分配（PSRAM） | background 应用开机即被拉起，避免常驻 32 KB；`rt_ringbuffer` 长度字段是 int16，不能超 32 767 |
+| 取消 | `s_stop` / `s_busy` / `s_play_end` 为 volatile 标志 | 跨线程只通过这些标志与 mq 交互 |
+
+## 6. 日志判据
+
+前缀统一为 `[musicol]`，正常链路应依次出现：
+
+```
+service start → network ready=1 → http start(outer) → redirect target →
+http start(cdn) → header length=... → body first size=... →
+http done ok=1 → playback open → playback play ret=0 → playback start →
+resume ... → http done ok=1 (body 收满) → tail done → play done state=0
+```
+
+- `header reject`：状态非 200/206，或续传拿到 200（会重发全量）。
+- `cdn url stale`：CDN 令牌失效，下一轮重新 302。
+- `playback open h=(nil)`：SDK 侧失败，配合 `owner=` 判断是否在错误内存作用域启动。
+- `network ready=0 wait=10000ms`：等待网络超时；先看 `ip` 是否已分配，再排查是否有高优先级线程把服务线程饿死。
+
+## 7. 平台依赖
+
+| 能力 | 位置 | 说明 |
+| --- | --- | --- |
+| HTTP 流式请求 | `modules/common/http/epd_http_stream.h`、`epd_http_core.c` | 头/体回调、取消、首包/空闲/总超时；端口 80 = 明文，0/其他 = TLS |
+| MP3 ring 池 | `src/platform/mp3_ringbuffer.c/h` | PSRAM 共享池，生产者 `put`、解码器 `get`，`set_eof` 通知结束 |
+| 音频导出 | `src/platform/epd_audio.c` | `RTM_EXPORT` `mp3ctrl_open_ringbuffer` 与 ring 接口，供动态应用链接 |
+| 内核配置 | `project/sf32lb57-epd-gyd7n6_hcpu/proj.conf` | `CONFIG_AUDIO_MP3_RINGBUFF_SUPPORT=y` |
+| 默认休眠 | `src/ui/ui_settings.c` | 系统休眠默认 5 分钟 |
+
+应用侧只导出 `app_main`、`epd_app_info`、`epd_app_background`、`module_init/cleanup`（见 `exports.map`）。
+
+## 8. 构建与验证
+
+```powershell
+. .\SiFli-SDK\export.ps1
+scons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards PREINSTALL=musicol STORAGE_IMAGE=1 -j8
+```
+
+烧录按平台文档走 `uart_download.bat`（本机调试口为 COM17）。验证判据：点播放后 1 s 内出现 `http start(cdn)`，随后 `body first`、`playback start`，有声；`http done` 的 `underruns` 保持 0。
+
+## 9. 已知限制与后续
+
+- R3 起播欠载：起播阶段 `rx mon gap` 约 1.0–1.65 s，当前未爆音但余量紧；暂停超过约 30 s 会被对端断开（靠 Range 续传恢复）。
+- R2 剩余：`STREAM_WORK_SRAM=0` 未启用；302 探测与音频请求是两次 TCP，后续改为「先探测长度 → 先开解码器 → 再发流式请求」。
+- R4/R5：歌单/搜索/账号、播放进度、错误恢复 UI 等，见 `musicol-development-plan.md`。

@@ -1,0 +1,16 @@
+{
+  "locales": ["zh_cn", "en_us"],
+  "strings": {
+    "musicol_title": {"zh_cn": "在线音乐", "en_us": "Online Music"},
+    "musicol_track": {"zh_cn": "测试音频：SoundHelix Song 1", "en_us": "Test track: SoundHelix Song 1"},
+    "musicol_play": {"zh_cn": "播放", "en_us": "Play"},
+    "musicol_stop": {"zh_cn": "停止", "en_us": "Stop"},
+    "musicol_idle": {"zh_cn": "就绪", "en_us": "Ready"},
+    "musicol_connecting": {"zh_cn": "连接中…", "en_us": "Connecting..."},
+    "musicol_playing": {"zh_cn": "播放中", "en_us": "Playing"},
+    "musicol_error": {"zh_cn": "播放失败", "en_us": "Playback failed"},
+    "musicol_no_network": {"zh_cn": "网络未连接", "en_us": "Network unavailable"},
+    "musicol_http_error": {"zh_cn": "HTTP 请求失败", "en_us": "HTTP request failed"},
+    "musicol_no_length": {"zh_cn": "音频不支持流式（无长度）", "en_us": "Stream has no content length"}
+  }
+}
