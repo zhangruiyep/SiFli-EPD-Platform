@@ -29,6 +29,8 @@ typedef struct
     uint16_t port;
     unsigned char *buffer;
     bool valid_data, stopped, http_complete, error_status;
+    /* Port 80 selects plaintext HTTP: no TLS record layer, no handshake. */
+    bool plain;
 } http_reader_t;
 
 bool epd_http_core_fail(http_reader_t *reader, const char *stage, int detail);

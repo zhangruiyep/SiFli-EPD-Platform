@@ -23,6 +23,16 @@ RTM_EXPORT(mp3ctrl_seek);
 RTM_EXPORT(mp3ctrl_getinfo);
 RTM_EXPORT(mp3_get_id3_start);
 RTM_EXPORT(mp3_get_id3_end);
+#if AUDIO_MP3_RINGBUFF_SUPPORT
+#include "mp3_ringbuffer.h"
+RTM_EXPORT(mp3ctrl_open_ringbuffer);
+RTM_EXPORT(mp3_ring_buffer_init);
+RTM_EXPORT(mp3_ring_buffer_reset);
+RTM_EXPORT(mp3_ring_buffer_put);
+RTM_EXPORT(mp3_ring_buffer_data_len);
+RTM_EXPORT(mp3_ring_buffer_space_len);
+RTM_EXPORT(mp3_ring_buffer_set_eof);
+#endif
 #endif
 
 #ifdef PKG_LIB_FLAC

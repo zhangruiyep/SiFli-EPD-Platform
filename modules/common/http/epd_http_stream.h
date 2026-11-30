@@ -40,7 +40,8 @@ typedef struct
     uint32_t version;                  /* EPD_HTTP_STREAM_VERSION */
     uint32_t options;                  /* Unknown bits are rejected. */
     const char *host;                  /* Bare DNS name or IPv4, as in epd_http.h. */
-    uint16_t port;                     /* 0 = 443; non-default port enters Host. */
+    uint16_t port;                     /* 0 = 443/TLS, 80 = plaintext HTTP;
+                                        * other ports use TLS and enter Host. */
     const char *path;
     const char *method;                /* NULL/GET or POST. */
     const epd_http_header_t *headers;
