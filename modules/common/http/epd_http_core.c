@@ -22,6 +22,10 @@
 /* https 的固定开销是根证书链（18 张，约 30~40 KB）加两个 16 KB 的 SSL 收发
  * 缓冲，再加最大 32 KB 的头部缓冲，128 KB 余量偏紧，故保持原来的 256 KB。 */
 #define STREAM_WORK_TLS_PSRAM (256u * 1024u)
+/* 这 8 KB 不能省：lwip 的 netconn_gethostbyname() 在调用线程里 rt_malloc 一个
+ * dns_api_msg，该分配记在本作用域的 SRAM 额度上；额度为 0 时 DNS 直接返回
+ * ERR_MEM(-1)，表现为「[http] dns-end v=-1」且每次请求都在 dns 阶段失败
+ * （2026-11-30 17:32 日志）。它是这块预留的唯一实际用途。 */
 #define STREAM_WORK_SRAM 8192u
 #define CLOSE_TIMEOUT_MS 100u
 
