@@ -7,21 +7,31 @@
 
 ### 0.1 仓库
 
-- 工作分支 `dev`；`main` 与 `dev` 均已快进到 `125c87b`（上游 11-27 的 16 个提交）。
-- 未提交内容（全部保留在工作树，**禁止 commit / push**）：
-  - 新模块 `modules/musicol/`、`src/platform/mp3_ringbuffer.{c,h}`
-  - `modules/common/http/epd_http_core.c|epd_http_internal.h|epd_http_stream.h`（**已定稿，未经允许不改**）
-  - `src/platform/epd_audio.c`（导出 ringbuffer 符号）、`project/.../proj.conf`
-  - `src/ui/ui_settings.c`（系统休眠默认改为 5 分钟，调试用）
-  - 子模块 `SiFli-SDK` 有本地改动
+- 工作分支 `dev`；`main` 与 `dev` 此前已快进到 `125c87b`（上游 11-27 的 16 个提交）。
+- 已在本地提交（**未推送**，GitHub 443/SSH 均不可达，网络恢复后 `git push origin dev`）：
+  - `bb5a8ae` 平台支撑：`epd_http*` 明文流式、`src/platform/mp3_ringbuffer.{c,h}`、`epd_audio.c` 导出、`proj.conf`、`ui_settings.c`（休眠默认 5 分钟）
+  - `58f260a` `modules/musicol/` 应用 + `doc/musicol-spec.md`
+- 子模块 `SiFli-SDK` 仍有本地改动，未提交。
 - 烧录只用 COM17；连不通先与用户确认，**禁止试探其它端口**。
 
 ### 0.2 当前任务
 
-P1「**亮屏点播放，首个流式请求发出后约 60 s 无响应**」（锁屏后不出现）已定位、已修复，本轮验证通过：
+P1、R2、R3 均已修复，真机验证通过，下一步进入 R4。
 
-- `16-56-48` 日志：`EPIC p=15/4 st=S hit=0`、`[musicol] network ready=1 iters=0 wait=0ms`、`[http] rx status=200 ... ms=229`、`playback open/play/start`、`play done state=0 error=0`。
-- 探针与临时诊断已全部删除；已重新编译并烧录 COM17（本版含 `localize()` 的 revision 早退），待用户按判据复测。
+- P1（亮屏 60 s 无响应）：`16-56-48` 验证；探针已删除，最终版已烧录。
+- R2（播放因果重排）：`17-37-00` 验证通过——
+  `dns-end v=0`、`head done ok=1 status=206 body=8192 len=4276601`、
+  `playback open buffered=2262`、`resume 1/30 at=8192`、`play done state=0 error=0`、`underruns=0`。
+- R2 的 `STREAM_WORK_SRAM=0` **不可行**：该 8 KB 额度是 lwip `netconn_gethostbyname()` 在调用线程
+  `rt_malloc(dns_api_msg)` 的唯一来源，置 0 后每次请求都 `[http] dns-end v=-1`（`17-32-13` 日志）。
+  已恢复 8192 并留注释，不再尝试。
+- 收尾时修掉重排循环「拿到首段后不退出」的漏洞（`17-37-00` 日志里连发 3 次 `head start`），
+  已重新编译烧录。
+- R3（流控与恢复）：`17-52-06` 验证通过——首段 24 KiB 后 `playback open buffered=18646`、
+  `playback start buffered=12726`，起播不再欠载；两次 Range 续传 `underruns=0`；
+  暂停/继续 `pause ring=10774 at=51845` → `resume at=51845 ring=10774` 位置一致；
+  结束 `play done state=0 error=0`。错误码分层（ENOMEM/HTTP/NETWORK）已实现，
+  该轮无失败场景，尚未在真机触发验证。
 
 ### 0.3 根因（已确认）
 
@@ -40,9 +50,8 @@ P1「**亮屏点播放，首个流式请求发出后约 60 s 无响应**」（�
 
 ### 0.4 下一步
 
-1. 用户复测：亮屏点播放，判据为 1 s 内出现 `[http] rx status=200`，`playback start` 后有声，无 60 s 等待。
-2. 通过后做 R2 剩余：`STREAM_WORK_SRAM=0`、302 → 长度探测 → 先开解码器 → 再发流式请求的因果重排。
-3. 之后 R3（起播欠载 `gap=1000~1647ms`、暂停 30 s 断连）→ R4 → R5。
+1. R4：播放前预取歌词/封面/歌单，播放中零 HTTP。
+2. R5：N0 验收，连续播放 60 s 无卡顿、无 `no more data`。
 
 ## 1. 阶段进度
 
@@ -50,13 +59,15 @@ P1「**亮屏点播放，首个流式请求发出后约 60 s 无响应**」（�
 | --- | --- | --- |
 | R0 | 把 `musicol.c` 拆成 7 个模块（行为等价） | ✅ 已完成 |
 | R1 | 单 service worker + `rt_mq` + 快照/revision + `ui_process` | ✅ 已完成 |
-| R2 | 修正播放因果、去掉冗余请求 | 🚧 部分完成（P1 已解除阻塞） |
-| R3 | 流控与恢复（背压、暂停断连 + Range、错误码） | 🚧 Range 续传已有；暂停 30 s 断连未做 |
+| R2 | 修正播放因果、去掉冗余请求 | ✅ 已完成（`17-37-00` 验证） |
+| R3 | 流控与恢复（背压、暂停断连 + Range、错误码） | ✅ 已完成（`17-52-06` 验证） |
 | R4 | 播放前预取歌词/封面/歌单，播放中零 HTTP | ⏳ 未开始 |
 | R5 | N0 验收：连续播放 60 s 无卡顿、无 `no more data` | ⏳ 未开始 |
 
-R2 已完成：删除 musicol 自己的冗余 DNS 解析（HTTP 核心连接前会解析）、去掉 warm-up 请求、CDN URL 整曲复用且失效时回退重走 302。
-R2 未完成：`STREAM_WORK_SRAM=0`、302 → 长度探测 → 先开解码器 → 再发流式请求的因果重排（当前仍是边下边播、边收边开）。
+R2 已完成：删除 musicol 自己的冗余 DNS 解析；去掉 warm-up 请求；CDN URL 整曲复用且失效时回退重走 302；
+起播改为「302 → 首段 `Range: bytes=0-24575`（拿总长 + 填 ring 开头）→ 开解码器 → `Range: bytes=24576-` 续传」，
+不再靠「半环预缓冲后主动 COMPLETE」触发起播。`STREAM_WORK_SRAM=0` 经真机证明会打断 DNS，已回滚。
+R3 把首段从 8 KiB 提到 24 KiB，并实现暂停即断连 + Range 续传与错误码分层。
 
 ## 2. 已确认事实
 
@@ -66,7 +77,7 @@ R2 未完成：`STREAM_WORK_SRAM=0`、302 → 长度探测 → 先开解码器 �
 - `16-56-48`（修复后）：`EPIC ... hit=0`、`network ready=1 iters=0 wait=0ms src=1`、`rx status=200 ms=229`，起播正常。
 - 说明占用者是 `EPIC`(15) 而非 prio 20 忙线程；battery(14) 因此一直准时，`tcpip`(10) 反而收不到包（IP 尚未配好）。
 
-### 2.2 播放期欠载与内存告警（R3/UI 范围）
+### 2.2 播放期欠载与内存告警（历史证据，欠载已由 R3 处理）
 
 - `[http] rx mon fd=3 gap=1681ms d=36880 calls=1341 want=57 err=11 avail=6164`、`gap=1135ms ... calls=53`，伴随 `W/audio mp3: 1057 < 2089, no more data`。
 - `14:40:16` 起 `lv_draw_buf_create_ex: No memory: 95x135 ... 12825Byte` 与 `tiny_ttf: out of memory`（heap 约剩 13 KB）。与 P1 无关，但会导致 UI 异常，单独跟进。
@@ -76,15 +87,15 @@ R2 未完成：`STREAM_WORK_SRAM=0`、302 → 长度探测 → 先开解码器 �
 | 主题 | 决策 |
 | --- | --- |
 | 并发骨架 | 单 service worker（`app_service`）+ `rt_mq`（深度 8）+ 快照/revision + `epd_service_ui_request` + `ui_process` |
-| 播放形态 | 边下边播，不落整曲盘；ring 32 KiB，HIGH 20 KiB / LOW 10 KiB，预缓冲 16 KiB |
-| 流式语义 | `on_body` 永不提前返回 COMPLETE；断流用 `Range: bytes=<已收>-` 续传（`MUSICOL_RESUMES=30`） |
+| 播放形态 | 边下边播，不落整曲盘；ring 32 KiB，HIGH 20 KiB / LOW 10 KiB，首段 24 KiB |
+| 流式语义 | 仅在首段够量/ring 满或暂停时于块边界 COMPLETE 断连；断流与暂停都用 `Range: bytes=<已收>-` 续传（`MUSICOL_RESUMES=30`） |
 | 重试 | 新连接最多 3 次；退避 2/4/8/16 s；额度类失败单独错误码 |
 | 切歌 | 立即静音 → cancel 旧流 → 等 perform 返回 → close 解码器/清 ring → 新流 |
-| 暂停 | 暂停且 ring 满持续 30 s 主动断连，恢复用 Range 续传 |
+| 暂停 | 在块边界立即 COMPLETE 断连（HTTP 引擎无法挂起 socket），恢复按 `received` 发 Range 续传 |
 | UI 刷新 | 按歌词句刷新，不逐字、不做 300 ms 轮询、不主动 `lv_refresh` |
 | 预取 | 歌词/封面/歌单在播放前取完，播放中零 HTTP |
-| 额度 | HTTP 侧 `STREAM_WORK_SRAM=0` 未实施；当前明文 64 KiB / TLS 256 KiB + 8 KiB SRAM |
-| 后续顺序 | P1 已完成；下一步补 R2 剩余，然后 R3 → R4 → R5 |
+| 额度 | HTTP 侧保持明文 64 KiB / TLS 256 KiB + 8 KiB SRAM（`STREAM_WORK_SRAM` 是 DNS 的唯一额度来源） |
+| 后续顺序 | P1、R2、R3 已完成；下一步 R4 → R5 |
 
 ## 4. 架构与模块
 
@@ -105,9 +116,11 @@ worker：`app_service_start`，栈 24576（PSRAM），`MUSICOL_PRIO_NET=20`（ap
 ```
 UI play → mq → worker
   resolve 302（epd_http_perform）
-  epd_http_stream_perform(CDN 明文 URL, on_body=ring put)
-    on_body 收到 ≥ 预缓冲 → want_start
+  fetch_head: epd_http_stream_perform(CDN, Range: bytes=0-24575)
+    head_header 取总长（206 的 Content-Range / 200 的 Content-Length）
+    head_body 把开头 24 KiB 写入 ring，够了就 COMPLETE 断连
   worker 在回调外 mp3ctrl_open_ringbuffer + play
+  stream_url: epd_http_stream_perform(CDN, Range: bytes=24576-, on_body=ring put)
   收满 content_length → set_eof → 排空 → close
   断流 → Range 续传；URL 失效 → 清 cdn 缓存，重走 302
 ```
@@ -125,7 +138,7 @@ UI play → mq → worker
 ## 6. 硬约束
 
 1. 平台代码保持与 HEAD 一致；`epd_http*` 已定稿，未经允许不改；改动限制在 `modules/musicol/**` 等应用侧。
-2. 未获批准不 commit / push。
+2. 提交 / 推送需用户批准；当前已批准并完成两个本地提交，推送待网络恢复。
 3. 必须可编译、可烧录、可观测；每一步给出日志判据。
 4. msh 不可用，取证只能靠代码探针（探针完成后必须删除）。
 5. 新建作用域前确认同 backend 无未退役竞争方；准入失败不得在 500 ms 内连发重试。
@@ -134,12 +147,16 @@ UI play → mq → worker
 
 | 项 | 说明 |
 | --- | --- |
+| `STREAM_WORK_SRAM` | 不能降到 0：DNS 在该作用域内 `rt_malloc(dns_api_msg)`，置 0 即 `dns-end v=-1` |
+| 首段 24 KiB 与 ID3 | `mp3ctrl_open_ringbuffer` 会消耗 ID3 标签；`17-52-06` 中 24576 → 剩余 18646，起播余量足够。若某曲 ID3（含封面）超过 24 KiB，open 仍可能在 ring 上阻塞，届时先探测 ID3 长度再定首段 |
+| 暂停与 socket | HTTP 引擎没有挂起 socket 的能力：回调返回 CONTINUE 会继续 recv 把数据写进 ring，自旋等待又撞 idle-timeout。因此暂停只能在块边界 COMPLETE 断连，恢复按 `received` 续传；`received` 与 ring 写入进度一致，已验证位置不丢 |
+| 错误码分层 | `detail == -RT_ENOMEM` → MEMORY，`status != 0` → HTTP，否则 NETWORK；实现已就位，真机尚未触发失败场景 |
 | `cdn_url_stale` | `status==0` 且无字节时也会清 CDN 缓存，可能多一次 302，需复核 |
 | 明文请求日志 | 仍打印 `[http] tls-init`，容易误判 |
 | 常驻占用 | `background:true` 使模块约 31 KB + 栈 24 KB 开机常驻 |
-| 播放欠载 | `gap=1681ms / err=11 / avail=6164`，R3 背压与暂停策略处理 |
+| 播放欠载 | 起播期 `gap=1681ms / err=11 / avail=6164` 已由 24 KiB 首段消除（`underruns=0`）；残余 `rx mon` 间隔仍可在长时间播放时观察 |
 | LVGL 内存 | `lv_draw_buf` / `tiny_ttf` 申请失败（14:40 日志），需单独排查 |
-| 调试设置 | `ui_settings.c` 休眠默认 5 分钟，收尾时确认是否恢复 |
+| 调试设置 | `ui_settings.c` 休眠默认 5 分钟：用户确认保留，不改 |
 
 ## 8. 节点与里程碑（简）
 

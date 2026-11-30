@@ -13,6 +13,8 @@ static bool s_ring_ready;
 static volatile bool s_stop;
 static volatile bool s_busy;
 static volatile bool s_play_end;
+/* 暂停标志同样由 UI 线程置位：取流循环在 HTTP 回调里自旋等待它变回 false。 */
+static volatile bool s_pause;
 
 static rt_tick_t s_clock_start;
 static musicol_snapshot_t s_published = { .revision = 1u };
@@ -83,13 +85,33 @@ bool musicol_cancelled(void)
     return s_stop || (s_service && epd_service_cancelled(s_service));
 }
 
+bool musicol_paused(void)
+{
+    return s_pause;
+}
+
 bool musicol_command(int command)
 {
     if (command == MUSICOL_CMD_STOP)
     {
         /* Not queued: the streaming loop polls this flag, and queueing it
          * would only replay a stale stop after the next play. */
+        s_pause = false;
         s_stop = true;
+        if (s_service) epd_service_wake(s_service);
+        return true;
+    }
+    /* 暂停/恢复只改标志：取流阻塞在 HTTP 回调里，只能由回调自己观察到变化。
+     * 不排队是因为它们必须在取流进行中就生效，不能等这一轮请求结束。 */
+    if (command == MUSICOL_CMD_PAUSE)
+    {
+        s_pause = true;
+        if (s_service) epd_service_wake(s_service);
+        return true;
+    }
+    if (command == MUSICOL_CMD_RESUME)
+    {
+        s_pause = false;
         if (s_service) epd_service_wake(s_service);
         return true;
     }
@@ -105,6 +127,7 @@ bool musicol_command(int command)
     /* STOP 不入队，只置位 s_stop；这里必须先清掉上一轮的取消标志，否则服务
      * 取到这条 PLAY 时会把它当成已经被停止。 */
     s_stop = false;
+    s_pause = false;
     if (rt_mq_send(s_commands, &command, sizeof(command)) != RT_EOK) return false;
     /* Give the page immediate feedback; the service republishes CONNECTING
      * when it picks the command up. */
@@ -121,6 +144,15 @@ static bool cdn_url_stale(const epd_http_stream_response_t *response, bool got_b
 {
     if (response->status == 0) return !got_bytes;
     return response->status < 200 || response->status >= 300;
+}
+
+/* 失败归类：额度不足与传输错误分开，UI 才能给出不同提示。HTTP 核心把
+ * rt_malloc 失败记成 -RT_ENOMEM，连 stage 都已写好时 status 仍为 0。 */
+static int failure_error(const epd_http_stream_response_t *response)
+{
+    if (response->detail == -RT_ENOMEM) return MUSICOL_ERR_MEMORY;
+    if (response->status != 0) return MUSICOL_ERR_HTTP;
+    return MUSICOL_ERR_NETWORK;
 }
 
 static void play_track(void)
@@ -141,6 +173,7 @@ static void play_track(void)
     s_busy = true;
     s_stop = false;
     s_play_end = false;
+    s_pause = false;
     s_clock_start = rt_tick_get();
     mp3_ring_buffer_reset();
     publish(MUSICOL_CONNECTING, MUSICOL_ERR_NONE);
@@ -177,99 +210,134 @@ static void play_track(void)
     else
     {
         musicol_url_t source, cdn = {0};
-        bool cdn_valid = false;
+        bool cdn_valid = false, head_ok = false;
 
         url_set(&source, MUSICOL_PRIMARY_HOST, MUSICOL_PRIMARY_PATH, MUSICOL_PLAIN_PORT);
 
-        /* Playback only starts once the body is flowing, so a connection that
-         * stalls before that point is dropped and redone on a fresh socket
-         * without losing audio. Once the decoder is running the body must not
-         * restart from byte 0: the request is repeated for the remaining bytes
-         * instead. */
-        bool resolved = false;
-        unsigned fresh = 0, resumes = 0;
+        /* 起播顺序固定为：302 解析 → 首段（长度 + ring 开头数据）→ 开解码器
+         * → Range 续传到曲尾。解码器只能在 HTTP 回调之外启动，而 open 又要读
+         * ring 里的 ID3/首帧，所以不能把它挪到任何请求之前；首段已经把这两件
+         * 事合并成一次连接，起播点不再靠「半环预缓冲后主动断连」达成。 */
+        unsigned fresh = 0;
         while (!musicol_cancelled())
         {
-            bool resume = stream.started;
-            if (resume)
-            {
-                if (resumes == MUSICOL_RESUMES) break;
-                resumes++;
-                rt_kprintf("[musicol] resume %u/%u at=%u len=%u ms=%lu\n", resumes,
-                           MUSICOL_RESUMES, (unsigned)stream.received,
-                           (unsigned)stream.content_length, musicol_ms());
-            }
-            else
-            {
-                if (fresh == MUSICOL_ATTEMPTS) break;
-                fresh++;
-                if (fresh > 1)
-                {
-                    rt_kprintf("[musicol] retry attempt=%u/%u ms=%lu\n", fresh, MUSICOL_ATTEMPTS,
-                               musicol_ms());
-                    /* A handle opened by the previous attempt owns a decoder
-                     * thread that keeps reading the shared ring. It must be
-                     * stopped before the ring is reused, otherwise two decoders
-                     * split one byte stream. */
-                    if (stream.ctrl)
-                    {
-                        mp3_ring_buffer_set_eof(1);
-                        mp3ctrl_close(stream.ctrl);
-                        stream.ctrl = NULL;
-                    }
-                    mp3_ring_buffer_reset();
-                    memset(&stream, 0, sizeof(stream));
-                    memset(&response, 0, sizeof(response));
-                    musicol_error_set(MUSICOL_ERR_NONE);
-                }
-            }
-            stream.resuming = resume;
+            if (fresh == MUSICOL_ATTEMPTS) break;
+            fresh++;
             /* The outer link answers 302 with a short-lived CDN URL. Asking for
              * it again on every resume costs 0.2-1.4 s of silence, so the target
              * is kept for the rest of this track and dropped as soon as the CDN
              * stops serving it: the next round then runs the 302 again and gets
              * a fresh URL. */
-            if (!cdn_valid && resolve_redirect(&source, &cdn))
+            if (!cdn_valid) cdn_valid = resolve_redirect(&source, &cdn);
+            if (!cdn_valid)
             {
-                resolved = true;
+                rt_kprintf("[musicol] redirect failed attempt=%u/%u ms=%lu\n", fresh,
+                           MUSICOL_ATTEMPTS, musicol_ms());
+                continue;
+            }
+            uint32_t before = stream.received;
+            head_ok = fetch_head(&cdn, &stream, &response);
+            if (!head_ok || cdn_url_stale(&response, stream.received > before))
+            {
+                rt_kprintf("[musicol] head unusable attempt=%u/%u status=%d ms=%lu\n", fresh,
+                           MUSICOL_ATTEMPTS, response.status, musicol_ms());
+                cdn_valid = false;
+                /* 重试前丢掉这半截数据，避免 ring 里残留上一次的字节。 */
+                mp3_ring_buffer_reset();
+                memset(&stream, 0, sizeof(stream));
+                memset(&response, 0, sizeof(response));
+                continue;
+            }
+            /* 首段已经可用：ring 里已有开头数据，立刻去开解码器，不再重试。 */
+            break;
+        }
+
+        if (head_ok && !musicol_cancelled())
+        {
+            /* 主请求从首段末尾续传；解码器此时才启动，ring 里已有开头数据。 */
+            stream.resuming = true;
+            if (!start_playback(&stream)) head_ok = false;
+        }
+
+        unsigned resumes = 0;
+        while (head_ok && !musicol_cancelled() && stream.received < stream.content_length)
+        {
+            if (resumes == MUSICOL_RESUMES) break;
+            /* 暂停断连后不再立刻重发 Range：等 UI 恢复，避免白连。此时解码器
+             * 停住，ring 保持原样，恢复后先放完 ring 里的字节再从 received 续传。 */
+            if (musicol_paused())
+            {
+                musicol_state_set(MUSICOL_PAUSED);
+                if (!stream.paused)
+                {
+                    stream.paused = true;
+                    mp3ctrl_pause(stream.ctrl);
+                    rt_kprintf("[musicol] pause ring=%u at=%u ms=%lu\n",
+                               (unsigned)mp3_ring_buffer_data_len(),
+                               (unsigned)stream.received, musicol_ms());
+                }
+                while (musicol_paused() && !musicol_cancelled()) rt_thread_mdelay(50);
+                if (musicol_cancelled()) break;
+                stream.paused = false;
+                mp3ctrl_resume(stream.ctrl);
+                musicol_state_set(MUSICOL_PLAYING);
+                rt_kprintf("[musicol] resume at=%u ring=%u ms=%lu\n",
+                           (unsigned)stream.received,
+                           (unsigned)mp3_ring_buffer_data_len(), musicol_ms());
+            }
+            resumes++;
+            rt_kprintf("[musicol] resume %u/%u at=%u len=%u ms=%lu\n", resumes,
+                       MUSICOL_RESUMES, (unsigned)stream.received,
+                       (unsigned)stream.content_length, musicol_ms());
+            uint32_t before = stream.received;
+            stream_url(&cdn, &stream, &response);
+            if (musicol_cancelled()) break;
+            if (cdn_url_stale(&response, stream.received > before))
+            {
+                rt_kprintf("[musicol] cdn url stale status=%d stage=%s detail=%d ms=%lu\n",
+                           response.status, response.stage ? response.stage : "-",
+                           response.detail, musicol_ms());
+                cdn_valid = false;
+                if (!resolve_redirect(&source, &cdn)) break;
                 cdn_valid = true;
             }
-            if (cdn_valid)
-            {
-                uint32_t before = stream.received;
-                stream_url(&cdn, &stream, &response);
-                if (cdn_url_stale(&response, stream.received > before))
-                {
-                    rt_kprintf("[musicol] cdn url stale status=%d stage=%s detail=%d ms=%lu\n",
-                               response.status, response.stage ? response.stage : "-",
-                               response.detail, musicol_ms());
-                    cdn_valid = false;
-                }
-            }
-            if (musicol_cancelled()) break;
-            /* 解码器只在 HTTP 回调之外启动：on_body 运行在 perform 的 work 作用域
-             * 内，SDK 的音频线程创建与内存申请在该上下文里会静默失败。 */
-            if (stream.want_start && !stream.started)
-            {
-                if (!start_playback(&stream)) break;
-            }
-            /* A complete body ends the loop; anything else that happened after
-             * the decoder started is a stall and is resumed. */
-            if (stream.started && stream.received >= stream.content_length) break;
         }
         stream.resuming = false;
-        if (!musicol_cancelled() && current_error() == MUSICOL_ERR_NONE)
-        {
-            if (!resolved || !stream.started || stream.received < stream.content_length)
-                musicol_error_set(MUSICOL_ERR_NETWORK);
-        }
+        if (!musicol_cancelled() && current_error() == MUSICOL_ERR_NONE &&
+            (!head_ok || !stream.started || stream.received < stream.content_length))
+            musicol_error_set(failure_error(&response));
 
         if (stream.ctrl)
         {
-            /* No more body bytes will arrive; let the decoder drain and stop. */
+            /* No more body bytes will arrive; let the decoder drain and stop.
+             * 暂停期间不推进倒计时，否则一暂停就被当成尾部放完。 */
             mp3_ring_buffer_set_eof(1);
-            for (int i = 0; i < MUSICOL_TAIL_WAIT_MS / 100 && !musicol_cancelled() && !s_play_end; ++i)
+            unsigned waited = 0;
+            while (waited < MUSICOL_TAIL_WAIT_MS / 100 && !musicol_cancelled() && !s_play_end)
+            {
+                if (musicol_paused())
+                {
+                    if (!stream.paused)
+                    {
+                        stream.paused = true;
+                        mp3ctrl_pause(stream.ctrl);
+                        musicol_state_set(MUSICOL_PAUSED);
+                        rt_kprintf("[musicol] pause tail ring=%u ms=%lu\n",
+                                   (unsigned)mp3_ring_buffer_data_len(), musicol_ms());
+                    }
+                    rt_thread_mdelay(100);
+                    continue;
+                }
+                if (stream.paused)
+                {
+                    stream.paused = false;
+                    mp3ctrl_resume(stream.ctrl);
+                    musicol_state_set(MUSICOL_PLAYING);
+                    rt_kprintf("[musicol] resume tail ms=%lu\n", musicol_ms());
+                }
                 rt_thread_mdelay(100);
+                ++waited;
+            }
             rt_kprintf("[musicol] tail done end=%d ring=%u ms=%lu\n", s_play_end,
                        (unsigned)mp3_ring_buffer_data_len(), musicol_ms());
             mp3ctrl_close(stream.ctrl);
@@ -290,6 +358,7 @@ static void run(epd_service_t *service)
     s_stop = false;
     s_busy = false;
     s_play_end = false;
+    s_pause = false;
     s_clock_start = rt_tick_get();
     publish(MUSICOL_IDLE, MUSICOL_ERR_NONE);
 

@@ -63,24 +63,14 @@ epd_http_stream_action_t stream_body(void *user, const unsigned char *data,
     while (offset < size)
     {
         if (musicol_cancelled()) return EPD_HTTP_STREAM_CANCEL;
-        /* The ring must never be filled before the decoder runs, otherwise the
-         * producer waits for space that nobody can free. Start on half a ring,
-         * or on the final bytes when the whole body is smaller than that.
-         * 这里只做记录并结束本次请求：解码器在 HTTP 回调里启动会落在
-         * perform 的内存作用域内（owner 已被切走），SDK 侧取上下文/取内存
-         * 会静默失败（2026-11-26 12:29 日志 error=5）。环里已有的字节保留，
-         * worker 回到主循环后启动解码，再用 Range 续传剩余部分。 */
-        if (!stream->started &&
-            (mp3_ring_buffer_data_len() >= MUSICOL_PREBUFFER ||
-             stream->received + (uint32_t)(size - offset) >= stream->content_length))
-        {
-            stream->want_start = true;
-            return EPD_HTTP_STREAM_COMPLETE;
-        }
-        /* Consumption-driven pacing: once the decoder runs, the producer parks
-         * at the high watermark and only resumes after the ring has drained to
-         * the low watermark. While parked the socket is not read, so at most
-         * one shallow slice stays in flight instead of a full ring. */
+        /* 暂停：本块还没写任何字节时直接结束本次请求。这样不丢数据，
+         * received 停在 ring 的写入进度上，恢复后从该位置续传。若已经写了
+         * 一部分，先写完这一块再走，避免把音频截断在块中间。 */
+        if (offset == 0 && musicol_paused()) return EPD_HTTP_STREAM_COMPLETE;
+        /* Consumption-driven pacing: the producer parks at the high watermark
+         * and only resumes after the ring has drained to the low watermark.
+         * While parked the socket is not read, so at most one shallow slice
+         * stays in flight instead of a full ring. */
         if (stream->started && stream->pacing)
         {
             if (mp3_ring_buffer_data_len() > MUSICOL_LOW_WATER)
@@ -127,12 +117,5 @@ epd_http_stream_action_t stream_body(void *user, const unsigned char *data,
         *valid_data = true;
     }
 
-    if (!stream->started &&
-        (mp3_ring_buffer_data_len() >= MUSICOL_PREBUFFER ||
-         stream->received >= stream->content_length))
-    {
-        stream->want_start = true;
-        return EPD_HTTP_STREAM_COMPLETE;
-    }
     return EPD_HTTP_STREAM_CONTINUE;
 }

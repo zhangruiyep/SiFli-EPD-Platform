@@ -10,12 +10,14 @@ static const char *status_text(const musicol_snapshot_t *snapshot)
     {
     case MUSICOL_CONNECTING: return epd_get_str(musicol_connecting);
     case MUSICOL_PLAYING: return epd_get_str(musicol_playing);
+    case MUSICOL_PAUSED: return epd_get_str(musicol_paused_state);
     case MUSICOL_ERROR:
         switch (snapshot->error)
         {
         case MUSICOL_ERR_NETWORK: return epd_get_str(musicol_no_network);
         case MUSICOL_ERR_HTTP: return epd_get_str(musicol_http_error);
         case MUSICOL_ERR_NO_LENGTH: return epd_get_str(musicol_no_length);
+        case MUSICOL_ERR_MEMORY: return epd_get_str(musicol_no_memory);
         default: return epd_get_str(musicol_error);
         }
     default: return epd_get_str(musicol_idle);
@@ -65,10 +67,23 @@ static void layout(musicol_page_t *page)
     }
 }
 
+/* 主按钮随状态切换：空闲时「播放」，播放/连接中「暂停」，暂停后「继续」。 */
+static const char *play_label(const musicol_snapshot_t *snapshot)
+{
+    switch (snapshot->state)
+    {
+    case MUSICOL_CONNECTING:
+    case MUSICOL_PLAYING: return epd_get_str(musicol_pause);
+    case MUSICOL_PAUSED: return epd_get_str(musicol_resume);
+    default: return epd_get_str(musicol_play);
+    }
+}
+
 static void status_update(musicol_page_t *page, const musicol_snapshot_t *snapshot)
 {
     if (page->shown_revision == snapshot->revision) return;
     epd_app_text(page->status, status_text(snapshot));
+    epd_app_text(lv_obj_get_child(page->play_button, 0), play_label(snapshot));
     page->shown_revision = snapshot->revision;
 }
 
@@ -88,7 +103,7 @@ static void localize(musicol_page_t *page)
     }
     bool updated = epd_app_text(page->title, epd_get_str(musicol_title));
     updated &= epd_app_text(page->track, epd_get_str(musicol_track));
-    updated &= epd_app_text(lv_obj_get_child(page->play_button, 0), epd_get_str(musicol_play));
+    updated &= epd_app_text(lv_obj_get_child(page->play_button, 0), play_label(&snapshot));
     updated &= epd_app_text(lv_obj_get_child(page->stop_button, 0), epd_get_str(musicol_stop));
     updated &= epd_app_text(page->status, status_text(&snapshot));
     layout(page);
@@ -105,8 +120,12 @@ static void changed(uint32_t events, void *context)
 static void play_clicked(lv_event_t *event)
 {
     musicol_page_t *page = lv_event_get_user_data(event);
-    musicol_command(MUSICOL_CMD_PLAY);
     musicol_snapshot_t snapshot;
+    musicol_snapshot_get(&snapshot);
+    if (snapshot.state == MUSICOL_PAUSED) musicol_command(MUSICOL_CMD_RESUME);
+    else if (snapshot.state == MUSICOL_PLAYING || snapshot.state == MUSICOL_CONNECTING)
+        musicol_command(MUSICOL_CMD_PAUSE);
+    else musicol_command(MUSICOL_CMD_PLAY);
     musicol_snapshot_get(&snapshot);
     status_update(page, &snapshot);
 }

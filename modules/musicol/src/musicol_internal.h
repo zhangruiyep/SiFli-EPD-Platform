@@ -53,7 +53,12 @@ unsigned long musicol_ms(void);
  * 只接受 priority >= 20（小于 20 直接 -RT_EINVAL），所以这里取允许范围内的
  * 最高值，与 wlan_app(20) 同级；main 为 19，无法再高。 */
 #define MUSICOL_PRIO_NET 20
-#define MUSICOL_PREBUFFER (MP3_RING_BUFFER_SIZE / 2)
+/* 首段请求：先向 CDN 要开头 MUSICOL_HEAD_BYTES 字节，响应头里带着总长度，
+ * 正文则让解码器 open 时的 ID3/首帧探测有数据可读。取 24 KB 而不是最早的一
+ * 个环水位：open 会先吃掉整段 ID3（实测约 5.9 KB），8 KB 首段起播时只剩
+ * 2.2 KB，1 s 内就欠载去等对端 1~1.8 s 的发包间隙（17-37-00 日志）。24 KB
+ * 扣掉 ID3 仍有约 4.5 s 余量，够跨过这个间隙，又不必把 32 KB 环写满。 */
+#define MUSICOL_HEAD_BYTES (24u * 1024u)
 /* Consumption-driven pacing. Before playback starts the ring is filled to the
  * prebuffer mark, but once the decoder runs the producer may only keep a
  * shallow slice in flight: it parks at the high mark and resumes after the
@@ -85,6 +90,7 @@ enum
     MUSICOL_IDLE = 0,
     MUSICOL_CONNECTING,
     MUSICOL_PLAYING,
+    MUSICOL_PAUSED,
     MUSICOL_ERROR,
 };
 
@@ -102,6 +108,8 @@ enum
 {
     MUSICOL_CMD_PLAY = 1,
     MUSICOL_CMD_STOP,
+    MUSICOL_CMD_PAUSE,
+    MUSICOL_CMD_RESUME,
 };
 
 /* 服务发布的只读状态。revision 每次变化 +1，UI 只在它变化时重绘。 */
@@ -118,8 +126,14 @@ void musicol_state_set(int state);
 void musicol_error_set(int error);
 /* 取流被取消：页面离开、用户停止或服务终止。HTTP 回调在服务线程上调用。 */
 bool musicol_cancelled(void);
+/* 暂停：解码器停住，取流回调不再读 socket 并立即断连（HTTP 引擎没有挂起
+ * socket 的能力，返回 CONTINUE 会把数据读进 ring；自旋等待又会撞上
+ * idle-timeout）。恢复时按 received 发 Range 续传，ring 里未播的部分先放完。 */
+
 void musicol_abort(void);
 void musicol_play_end_set(void);
+/* UI 线程置位；服务线程与 HTTP 回调只读。 */
+bool musicol_paused(void);
 /* UI 线程投递命令；返回 false 表示命令没有送达（服务未运行）。 */
 bool musicol_command(int command);
 
@@ -132,14 +146,14 @@ typedef struct
     uint32_t underruns;
     rt_tick_t first_tick;
     bool started;
-    /* 回调里只置该标志：解码器改由服务主循环启动。 */
-    bool want_start;
     bool waiting;
     /* Set while the producer is parked at the high watermark waiting for the
      * decoder to drain the ring down to the low watermark. */
     bool pacing;
     /* Set while requesting the remainder of a body already playing. */
     bool resuming;
+    /* 已对解码器执行过 pause；恢复时据此决定是否 resume。 */
+    bool paused;
 } musicol_stream_t;
 
 bool stream_header(void *user, const char *name, const char *value);
@@ -161,6 +175,10 @@ epd_http_stream_action_t probe_body(void *user, const unsigned char *data, size_
                                     bool *valid_data);
 /* Resolve the redirect of a source URL into its final HTTPS target. */
 bool resolve_redirect(const musicol_url_t *source, musicol_url_t *target);
+/* 取首段：从响应头得到总长度，并把开头若干字节写进 ring，供随后启动的解码器
+ * 解析 ID3/首帧。成功后 stream->content_length 与 stream->received 都已就绪。 */
+bool fetch_head(const musicol_url_t *url, musicol_stream_t *stream,
+                epd_http_stream_response_t *response);
 bool stream_url(const musicol_url_t *url, musicol_stream_t *stream,
                 epd_http_stream_response_t *response);
 
