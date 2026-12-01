@@ -17,15 +17,19 @@
 #define RTM_EXPORT(x)
 #define RT_ASSERT(x) CHECK(x)
 #define RT_NULL NULL
+#define RT_FALSE false
+#define RT_TRUE true
 #define rt_strlen strlen
 #define rt_strncpy strncpy
 #define rt_strcmp strcmp
+#define rt_memcpy memcpy
 #define DFS_FS_FLAG_FULLPATH 1
 #define RT_FIOFTRUNCATE 0x52540000u
 #define EPD_APP_PSRAM 1
 #ifndef O_ACCMODE
 #define O_ACCMODE 3
 #endif
+typedef bool rt_bool_t;
 typedef long rt_off_t;
 typedef uint32_t rt_uint32_t;
 typedef uint16_t rt_uint16_t;
@@ -83,6 +87,8 @@ static int raw_write(struct dfs_fd *fd,const void *data,size_t size){(void)fd;(v
 static int raw_ioctl(struct dfs_fd *fd,int cmd,void *arg){(void)fd;(void)cmd;(void)arg;return 0;}
 static int raw_unlink(struct dfs_filesystem *fs,const char *path){(void)fs;(void)path;return 0;}
 static int raw_rename(struct dfs_filesystem *fs,const char *a,const char *b){(void)fs;(void)a;(void)b;return 0;}
+#define EPD_SERVICE_UI_FILES 4u
+static void app_service_ui_signal(uint32_t events){(void)events;}
 #include "watch_actual.inc"
 static const struct dfs_file_ops original_files={raw_open,raw_close,raw_ioctl,raw_write};
 static const struct dfs_filesystem_ops original_ops={"host",0,&original_files,raw_unlink,raw_rename};
@@ -108,10 +114,12 @@ static int stat(const char *path,struct stat *out){
 /* The raw engines model FatFS visible-entry ordinals and LittleFS ordinals
  * including ./..; all DFS offset conversions below are production functions. */
 typedef int FRESULT;
+typedef int FATFS;
 enum {FR_OK=0,FR_INT_ERR=1,AM_DIR=16};
-typedef struct {unsigned cursor;} fat_dir_t;
+typedef struct {unsigned cursor;struct {FATFS *fs;} obj;} fat_dir_t;
 typedef struct {long fptr;} FIL;
 typedef struct {char fname[256],altname[16];unsigned fattrib;} FILINFO;
+static struct {FATFS *fs;char path[DFS_PATH_MAX];FILINFO fno;rt_bool_t valid;} elm_stat_cache;
 static int f_lseek(FIL *fd,long offset){fd->fptr=offset;return FR_OK;}
 static int elm_result_to_dfs(int result){return result?-EIO:0;}
 static int dir_sdi(fat_dir_t *dir,unsigned offset){dir->cursor=offset;return FR_OK;}
@@ -181,21 +189,30 @@ typedef void ui_settings_list_t;
 typedef struct {int dummy;} app_content_handler_t;
 typedef void (*files_picker_callback_t)(void);
 #include "file_view_actual.inc"
-static struct {void *feature;int id;bool foreground;} context,*current=&context;
+static struct {void *feature;void *screen;int id;bool foreground;} context,*current=&context;
 static void text_update(void *object,const char *text){(void)object;(void)text;CHECK(!lock_depth);}
 static const char *epd_get_str(const char *s){return s;}
+#define LV_EXT_STR_ID(id) (id)
+#define EPD_SERVICE_UI_STORAGE 1u
+#define EPD_SERVICE_UI_DISPLAY 2u
 #define platform_storage_unavailable "unavailable"
 #define platform_operation_failed "failed; retry"
 #define platform_folder "folder"
 #define platform_unreadable "unreadable"
+#define platform_setting_failed "setting failed"
+#define platform_card "card"
+#define platform_internal_space "internal"
 static void storage_format_size(uint64_t size,char *out,size_t capacity){snprintf(out,capacity,"%llu",(unsigned long long)size);}
+static void epd_app_ui_listen(void *screen,uint32_t events,void (*cb)(uint32_t,void *),void *ctx){(void)screen;(void)events;(void)cb;(void)ctx;}
 static void files_retranslate(void);
 static void files_render(void);
 static void picker_detach(files_view_t *view){view->pick_owner=NULL;}
+static void lv_obj_invalidate(void *obj){(void)obj;}
 static void lv_timer_delete(void *timer){(void)timer;}
 static void ui_settings_list_destroy(void *list){(void)list;}
 static void lv_free(void *view){free(view);}
 #include "file_page_actual.inc"
+static void files_sheet_close(files_view_t *view){(void)view;}
 static void files_retranslate(void){files_render_directory(current->feature);}
 static void files_render(void){files_render_directory(current->feature);}
 static void page_render(files_view_t *view){
@@ -215,6 +232,10 @@ static int pending_page;
 #define NAV_IDLE 0
 static void app_card_process(void){}
 static uint32_t storage_release_request_id(void){return release_request;}
+static bool storage_release_for_export(void){return false;}
+static bool storage_release_timed_out(void){return false;}
+static bool usb_card_reader_set_enabled(bool enabled){(void)enabled;return true;}
+static void popup_open_i18n(const char *id,const char *detail){(void)id;(void)detail;}
 static bool lv_refreshing_done(void){return true;}
 static void reading_fonts_release_storage(void){CHECK(!open_handles);++release_notifications;}
 static bool reading_font_release_storage(void){CHECK(!open_handles);return font_release_done;}

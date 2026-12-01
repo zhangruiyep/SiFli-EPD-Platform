@@ -1164,9 +1164,9 @@ bool epd_http_core_perform(http_reader_t *reader, char **body, size_t *used, boo
     if (!line) CONNECTION_RETURN(fail(reader, "headers-alloc", -RT_ENOMEM));
     reader->buffer = epd_app_alloc(IO_SLICE, EPD_APP_PSRAM);
     if (!reader->buffer) { fail(reader, "receive-alloc", -RT_ENOMEM); goto finish; }
-    reader->tls = stream ? epd_app_alloc(sizeof(*reader->tls), EPD_APP_PSRAM) : rt_calloc(1, sizeof(*reader->tls));
+    reader->tls = epd_app_alloc(sizeof(*reader->tls), EPD_APP_PSRAM);
     if (!reader->tls) { fail(reader, "tls-session-alloc", -RT_ENOMEM); goto finish; }
-    if (stream) memset(reader->tls, 0, sizeof(*reader->tls));
+    memset(reader->tls, 0, sizeof(*reader->tls));
     trace_request(reader, "alloc-ok", 0);
     reader->response->stage = "tls-init";
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
@@ -1186,13 +1186,11 @@ bool epd_http_core_perform(http_reader_t *reader, char **body, size_t *used, boo
      * -0x7f00 = ALLOC_FAILED）。 */
     if (reader->plain) goto transport;
 #endif
-    if (stream)
     {
         size_t length = strlen(request->host) + 1;
         reader->tls->host = epd_app_alloc(length, EPD_APP_PSRAM);
         if (reader->tls->host) memcpy(reader->tls->host, request->host, length);
     }
-    else reader->tls->host = rt_strdup(request->host);
     if (!reader->tls->host) { fail(reader, "tls-host-alloc", -RT_ENOMEM); goto finish; }
     reader->response->stage = "tls-context";
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
