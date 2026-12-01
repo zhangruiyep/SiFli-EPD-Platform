@@ -1179,11 +1179,10 @@ bool epd_http_core_perform(http_reader_t *reader, char **body, size_t *used, boo
 #endif
     if (reader->response->detail || expired(reader)) goto finish;
 #if defined(BUILD_DLMODULE)
-    /* 明文 80 端口由 plain_recv/plain_send 直连（会话结构体只用来存 fd），
-     * 不需要主机名、根证书链和 SSL 上下文。若也走 context，会白白拉起 18 张
-     * 根证书和两个 16 KB 的 SSL 收发缓冲（合计约 80 KB），必然超出流式请求
-     * 额度（2026-11-26 日志：music.163.com:80 的 302 探测在 tls-context 报
-     * -0x7f00 = ALLOC_FAILED）。 */
+    /* 明文 80 端口由 plain_recv/plain_send 直连，会话结构体只用来存 fd。
+     * 走 context 会解析 18 张根证书（约 30~40 KB），并在 mbedtls_ssl_setup 里
+     * 分配两个 16 KB 的收发缓冲（MBEDTLS_SSL_MAX_CONTENT_LEN 默认 16384），
+     * 加上 ssl/conf 等结构体已超出明文路径 STREAM_WORK_PSRAM 的 64 KB 额度。 */
     if (reader->plain) goto transport;
 #endif
     {
