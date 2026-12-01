@@ -7,37 +7,33 @@
 
 ### 0.1 仓库
 
-- 工作分支 `dev`；`main` 与 `dev` 此前已快进到 `125c87b`（上游 11-27 的 16 个提交）。
-- 已在本地提交（**未推送**，GitHub 443/SSH 均不可达，网络恢复后 `git push origin dev`）：
+- 工作分支 `dev`，已与 `origin/dev` 同步（最新 `6101b35 feat(musicol): prefetch metadata, cover and lyrics`）。
+- 已推送的关键提交：
   - `bb5a8ae` 平台支撑：`epd_http*` 明文流式、`src/platform/mp3_ringbuffer.{c,h}`、`epd_audio.c` 导出、`proj.conf`、`ui_settings.c`（休眠默认 5 分钟）
   - `58f260a` `modules/musicol/` 应用 + `doc/musicol-spec.md`
-- 子模块 `SiFli-SDK` 仍有本地改动，未提交。
-- 烧录只用 COM17；连不通先与用户确认，**禁止试探其它端口**。
+  - `6101b35` R4：预取详情/歌词/封面/歌单、5 行歌词、相对布局
+- 子模块 `SiFli-SDK` 干净（构建会自动改 `mbedtls_228/ports/src/tls_certificate.c`，提交前已还原）。
+- 构建：先 dot-source `%LOCALAPPDATA%\Temp\sifli-sdk-export\sdk-env-*.ps1`，再
+  `python -m SCons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=E:/work/Github/SiFli-EPD-Platform/boards PREINSTALL=musicol STORAGE_IMAGE=1 -j8`。
+- 烧录只用 COM17，地址以 build 目录 `uart_download.bat` 为准；连不通先与用户确认，**禁止试探其它端口**。
 
 ### 0.2 当前任务
 
-P1、R2、R3 均已修复，真机验证通过；播放页 UI 重排完成，下一步进入 R4。
+P1、R2、R3、R4 均已完成并真机验证，下一步是 R5（连续播放 60 s 验收）。
 
-- UI 重排（`13-44-01` 验证）：顶部封面 + 歌名/歌手/专辑，中间歌词占位，底部只读进度 + 五个图标按钮。
-  状态行默认隐藏，仅 `ERROR` 时在专辑下方显示原因。
-  图标改为 musicol 私有的 MingCute I4 图集（`assets/controls` + `generate_controls.cjs` → `src/musicol_icons.c`）。
-  播放列表/上一曲/下一曲去掉 `CLICKABLE` 占位；进度槽用 `epd_app_panel`（动态模块不能引用未导出的 `lv_bar_*`）。
-  排查记录：`screen_prepare()` 曾误返回标题 label，导致其余控件全挂在该 label 下不可见。
-
-- P1（亮屏 60 s 无响应）：`16-56-48` 验证；探针已删除，最终版已烧录。
-- R2（播放因果重排）：`17-37-00` 验证通过——
-  `dns-end v=0`、`head done ok=1 status=206 body=8192 len=4276601`、
-  `playback open buffered=2262`、`resume 1/30 at=8192`、`play done state=0 error=0`、`underruns=0`。
-- R2 的 `STREAM_WORK_SRAM=0` **不可行**：该 8 KB 额度是 lwip `netconn_gethostbyname()` 在调用线程
-  `rt_malloc(dns_api_msg)` 的唯一来源，置 0 后每次请求都 `[http] dns-end v=-1`（`17-32-13` 日志）。
-  已恢复 8192 并留注释，不再尝试。
-- 收尾时修掉重排循环「拿到首段后不退出」的漏洞（`17-37-00` 日志里连发 3 次 `head start`），
-  已重新编译烧录。
-- R3（流控与恢复）：`17-52-06` 验证通过——首段 24 KiB 后 `playback open buffered=18646`、
-  `playback start buffered=12726`，起播不再欠载；两次 Range 续传 `underruns=0`；
-  暂停/继续 `pause ring=10774 at=51845` → `resume at=51845 ring=10774` 位置一致；
-  结束 `play done state=0 error=0`。错误码分层（ENOMEM/HTTP/NETWORK）已实现，
-  该轮无失败场景，尚未在真机触发验证。
+- R4（歌词/封面/歌单）：起播前一次性预取——
+  热歌榜 `3778678`（只预取不开放切歌）、歌曲 `33894312` 详情与 LRC 歌词、封面。
+  封面按 UI 实际显示像素 220 请求七牛 `imageView&thumbnail=220x220&type=jpg`（约 8 KB JPEG；
+  网易云 `?param=WxH` 会回 75 KB PNG，硬件 JPEGD 解不了），硬件解码后用 EPIC 抖动成 4 级灰并展开为 L8。
+  播放页歌词改为 5 行滚动，当前句固定第 3 行、黑色加粗，上下灰色；解码回调每秒上报已播秒数，
+  仅歌词行号变化才发布 revision。播放中日志无新增 HTTP 请求。封面/歌词/时间已真机确认正常。
+- 布局整理：所有控件创建时不再写死坐标/尺寸，统一由 `epd_ui_content_area()` 与
+  `epd_ui_px/epd_ui_touch` 计算，适配分辨率与缩放。
+- 占位文案：i18n「测试音频…」改为「未知歌曲 / Unknown song」，与「未知歌手/未知专辑」一致。
+- 历史记录（R2/R3）：播放因果重排与流控恢复已分别由 `17-37-00`、`17-52-06` 验证；
+  错误码分层（ENOMEM/HTTP/NETWORK）已实现，尚未在真机触发失败场景。
+- 注意（R2 结论）：`STREAM_WORK_SRAM=0` **不可行**，该 8 KB 是 lwip `netconn_gethostbyname()`
+  在调用线程 `rt_malloc(dns_api_msg)` 的唯一额度来源，置 0 后每次请求 `[http] dns-end v=-1`，已恢复 8192。
 
 ### 0.3 根因（已确认）
 
@@ -57,6 +53,8 @@ P1、R2、R3 均已修复，真机验证通过；播放页 UI 重排完成，下
 ### 0.4 下一步
 
 1. R5：N0 验收，连续播放 60 s 无卡顿、无 `no more data`。
+   判据：`underruns=0`、`http done ok=1`、`play done state=0 error=0`；播放中不出现新增 `[musicol] get/cover/playlist`。
+2. R4 收尾已做：plan/spec 同步、代码提交并推送 `origin/dev`。
 
 ## 1. 阶段进度
 
