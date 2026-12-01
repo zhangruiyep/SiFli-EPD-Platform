@@ -192,8 +192,17 @@ void musicol_ui_retire(void);
 
 typedef struct
 {
-    lv_obj_t *screen, *back, *title, *track, *status, *play_button, *stop_button;
-    uint32_t locale_revision;
+    lv_obj_t *screen, *back, *title;
+    /* 顶部：封面与曲目信息。 */
+    lv_obj_t *cover, *cover_icon, *track, *artist, *album, *status;
+    /* 中间：歌词区。 */
+    lv_obj_t *lyrics, *lyrics_text;
+    /* 底部：只读进度、时间与五个控制按钮。 */
+    lv_obj_t *elapsed, *duration, *progress;
+    lv_obj_t *queue_button, *previous_button, *play_button, *play_icon;
+    lv_obj_t *next_button, *stop_button;
+    int playing;
+    uint32_t locale_revision, scale_revision;
     uint32_t shown_revision;
 } musicol_page_t;
 

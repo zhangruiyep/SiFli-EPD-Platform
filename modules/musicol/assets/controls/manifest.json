@@ -1,0 +1,16 @@
+{
+  "source": "MingCute",
+  "version": "3.0.2",
+  "revision": "ca98bb55513a22ff0dab713aaf7870b512944653",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/mingcute-design/mingcute-icons",
+  "icons": {
+    "play": "regular/media/play",
+    "pause": "regular/media/pause",
+    "previous": "regular/media/skip_previous",
+    "next": "regular/media/skip_forward",
+    "stop": "regular/media/stop",
+    "queue": "regular/media/playlist",
+    "music": "regular/media/music"
+  }
+}

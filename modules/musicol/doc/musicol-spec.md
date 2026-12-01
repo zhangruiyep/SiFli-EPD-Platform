@@ -16,16 +16,25 @@
 
 ## 2. 页面与交互
 
-页面由 `musicol_ui.c` 构建：返回按钮、标题、曲目、状态、播放/停止两个按钮。
+页面由 `musicol_ui.c` 构建，布局参照 music 应用的正在播放页：顶部约 1/4 是封面框与曲目信息（歌名、歌手、专辑），中间为歌词区，底部为时间、进度与五个控制按钮。
+
+| 区域 | 内容 |
+| --- | --- |
+| 顶部 | 居中方形封面框（`MUSIC_LARGE` 图标占位）+ 歌名（TITLE）+ 歌手/专辑（SMALL），均居中；状态行默认隐藏，仅 `ERROR` 时在专辑下方显示原因 |
+| 中间 | 歌词容器，居中显示「暂无歌词」占位 |
+| 底部 | `00:00` / `--:--`、只读进度槽（灰底、值恒为 0）、播放列表 / 上一曲 / 播放暂停 / 下一曲 / 停止五个图标按钮 |
 
 | 操作 | 行为 |
 | --- | --- |
-| 播放 | 空闲时 `musicol_command(MUSICOL_CMD_PLAY)` 入队，立即发布 `CONNECTING`；服务已在连接/播放中则忽略 |
-| 暂停/继续 | 播放中按钮显示「暂停」，点击置 `s_pause` 并由服务在块边界断连；暂停后按钮显示「继续」，点击清标志并按 `Range` 续传 |
+| 播放 | 空闲时 `musicol_command(MUSICOL_CMD_PLAY)` 入队，立即发布 `CONNECTING`；服务已在连接/播放中则忽略；主按钮图标随状态在播放/暂停间切换 |
+| 暂停/继续 | 播放中点击置 `s_pause` 并由服务在块边界断连；暂停后再点清标志并按 `Range` 续传 |
 | 停止 | `musicol_command(MUSICOL_CMD_STOP)`：不入队，置取消位 `s_stop`，进行中的取流尽快结束 |
+| 占位按钮 | 播放列表、上一曲、下一曲去掉 `CLICKABLE`，无事件；封面、歌手/专辑、歌词、进度条为静态占位（快照只有 `revision/state/error`，没有播放位置、时长与曲目元数据） |
 | 离开页面 | `ONSTOP` 时同样发停止并注销监听 |
 
-状态：`IDLE` / `CONNECTING` / `PLAYING` / `PAUSED` / `ERROR`；错误细分 `NETWORK`、`HTTP`、`NO_LENGTH`、`MEMORY`、`AUDIO`。中英文键表见 `i18n/strings.json`。
+图标为 musicol 私有图集：`assets/controls/*.svg`（MingCute 3.0.2）+ `assets/generate_controls.cjs` 生成 `src/musicol_icons.c/.h`，按 `epd_ui_scale_percent()` 的 90/95/100/110/120 五档预生成 I4 位图，由 `musicol_icon(id, scale)` 取用；不复用 music 模块的私有符号，也不改平台图标清单。
+
+状态：`IDLE` / `CONNECTING` / `PLAYING` / `PAUSED` / `ERROR`；错误细分 `NETWORK`、`HTTP`、`NO_LENGTH`、`MEMORY`、`AUDIO`。正常状态不显示状态行，只有 `ERROR` 才显示对应原因。中英文键表见 `i18n/strings.json`。
 
 事件监听：只订阅 `EPD_SERVICE_UI_SETTINGS`。`localize()` 先比较 `epd_locale_revision()`，语言未变时只补状态文本，绝不重排——`layout()` 里的 `lv_obj_set_style_*` 在 LVGL v9 不比较值、会无条件 invalidate 整屏，叠加 `EPD_SERVICE_UI_DISPLAY` 的帧完成回调会形成自持重绘并占满 EPIC（详见平台编码规则技能）。
 

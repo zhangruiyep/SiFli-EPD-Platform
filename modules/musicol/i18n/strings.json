@@ -15,6 +15,9 @@
     "musicol_no_network": {"zh_cn": "网络未连接", "en_us": "Network unavailable"},
     "musicol_http_error": {"zh_cn": "HTTP 请求失败", "en_us": "HTTP request failed"},
     "musicol_no_length": {"zh_cn": "音频不支持流式（无长度）", "en_us": "Stream has no content length"},
-    "musicol_no_memory": {"zh_cn": "内存不足", "en_us": "Out of memory"}
+    "musicol_no_memory": {"zh_cn": "内存不足", "en_us": "Out of memory"},
+    "musicol_artist_unknown": {"zh_cn": "未知歌手", "en_us": "Unknown artist"},
+    "musicol_album_unknown": {"zh_cn": "未知专辑", "en_us": "Unknown album"},
+    "musicol_no_lyrics": {"zh_cn": "暂无歌词", "en_us": "No lyrics"}
   }
 }
