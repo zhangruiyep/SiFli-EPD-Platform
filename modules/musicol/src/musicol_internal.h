@@ -71,6 +71,18 @@ unsigned long musicol_ms(void);
 #define MUSICOL_WAIT_NETWORK_MS 10000
 #define MUSICOL_TAIL_WAIT_MS 30000
 
+/* R4 预取：曲目与歌单固定（暂不开放切歌）。封面按实际显示尺寸向网易云
+ * 要缩略图（?param=WxH），避免下载原图再在本地缩小。 */
+#define MUSICOL_SONG_ID "33894312"
+#define MUSICOL_PLAYLIST_ID 3778678u
+#define MUSICOL_PLAYLIST_PREFETCH 20u
+#define MUSICOL_COVER_DESIGN_PX 220u
+#define MUSICOL_TEXT_MAX 96
+#define MUSICOL_LYRIC_MAX 96
+#define MUSICOL_LYRIC_TEXT_MAX 96
+/* 播放页歌词区显示的行数：当前句固定在第 3 行，其余为上下文。 */
+#define MUSICOL_LYRIC_ROWS 5
+
 typedef struct
 {
     char host[MUSICOL_HOST_MAX];
@@ -112,12 +124,38 @@ enum
     MUSICOL_CMD_RESUME,
 };
 
+typedef struct
+{
+    uint32_t ms;
+    char text[MUSICOL_LYRIC_TEXT_MAX];
+} musicol_lyric_line_t;
+
+/* 一首歌的全部可显示数据，整块分配在 PSRAM：封面像素紧跟结构体之后并按
+ * 64 字节对齐。track 只由服务线程创建，发布后只读。 */
+typedef struct musicol_track
+{
+    char title[MUSICOL_TEXT_MAX];
+    char artist[MUSICOL_TEXT_MAX];
+    char album[MUSICOL_TEXT_MAX];
+    uint32_t duration_ms;
+    uint16_t lyric_count;
+    uint16_t cover_px;
+    uint8_t *cover_data;
+    musicol_lyric_line_t lyric[MUSICOL_LYRIC_MAX];
+    lv_image_dsc_t cover;
+    void *block; /* epd_app_free 的分配基址 */
+} musicol_track_t;
+
 /* 服务发布的只读状态。revision 每次变化 +1，UI 只在它变化时重绘。 */
 typedef struct
 {
     uint32_t revision;
     int state;
     int error;
+    /* R4：已播秒数、当前歌词行（-1 表示未到第一句）与曲目数据。 */
+    uint32_t position_s;
+    int lyric_line;
+    const musicol_track_t *track;
 } musicol_snapshot_t;
 
 void musicol_snapshot_get(musicol_snapshot_t *out);
@@ -136,6 +174,21 @@ void musicol_play_end_set(void);
 bool musicol_paused(void);
 /* UI 线程投递命令；返回 false 表示命令没有送达（服务未运行）。 */
 bool musicol_command(int command);
+
+/* ---- R4：播放前一次性预取元数据/歌词/封面/歌单，播放中不再发 HTTP ---- */
+/* 预取用的 HTTPS GET：成功返回 PSRAM 中 NUL 结尾的正文，调用方用
+ * epd_app_free 释放；失败返回 NULL。 */
+char *musicol_https_get(const char *host, const char *path, int body_limit, long *size);
+/* 按 song_id 取歌曲详情、歌词与封面；cover_px 为实际显示像素（会取偶）。
+ * 返回的 track 由服务线程持有，失败时仍返回可显示的空壳。 */
+musicol_track_t *musicol_track_load(const char *song_id, unsigned cover_px);
+void musicol_track_free(musicol_track_t *track);
+/* 下载 url（网易云 picUrl）的缩略图，硬件解码 + 4 级抖动后存成 L8 灰度。 */
+void musicol_cover_load(musicol_track_t *track, const char *url);
+/* 歌单只预取（当前不开放切歌），每个会话取一次。 */
+void musicol_playlist_prefetch(void);
+/* 解码回调每秒上报已播秒数；只有歌词行变化时才发布快照。 */
+void musicol_position_update(uint32_t seconds);
 
 typedef struct
 {
@@ -195,8 +248,8 @@ typedef struct
     lv_obj_t *screen, *back, *title;
     /* 顶部：封面与曲目信息。 */
     lv_obj_t *cover, *cover_icon, *track, *artist, *album, *status;
-    /* 中间：歌词区。 */
-    lv_obj_t *lyrics, *lyrics_text;
+    /* 中间：歌词区，MUSICOL_LYRIC_ROWS 行，当前句居中。 */
+    lv_obj_t *lyrics, *lyric_lines[MUSICOL_LYRIC_ROWS];
     /* 底部：只读进度、时间与五个控制按钮。 */
     lv_obj_t *elapsed, *duration, *progress;
     lv_obj_t *queue_button, *previous_button, *play_button, *play_icon;
@@ -204,6 +257,9 @@ typedef struct
     int playing;
     uint32_t locale_revision, scale_revision;
     uint32_t shown_revision;
+    /* R4：已经画到界面上的曲目与歌词行，避免快照每变一次就全量重设。 */
+    const musicol_track_t *shown_track;
+    int shown_lyric;
 } musicol_page_t;
 
 void root_message(gui_app_msg_type_t message, void *parameter);

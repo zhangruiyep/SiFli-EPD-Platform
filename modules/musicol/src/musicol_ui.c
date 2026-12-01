@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* 页面：正在播放布局、本地化、状态刷新与按钮事件。
  * 布局参照 music 应用的正在播放页：顶部封面与曲目信息，中间歌词，
- * 底部进度与控制。服务快照只有状态，没有播放位置与时长，所以进度条只读；
- * 封面、歌词、歌手/专辑、上一曲/下一曲/播放列表尚未接入真实数据，先占位。 */
+ * 底部进度与控制。数据来自服务预取的快照：曲目/封面/歌词按快照更新，
+ * 歌词只在行变化时刷新；上一曲/下一曲/播放列表仍未开放（只预取歌单）。 */
 #include "musicol_internal.h"
 #include "musicol_icons.h"
 
@@ -41,7 +41,8 @@ static lv_obj_t *label_create(lv_obj_t *parent, int x, int y, int width, int hei
 static lv_obj_t *icon_button(lv_obj_t *parent, const lv_image_dsc_t *source,
                              lv_event_cb_t callback, void *data, lv_obj_t **icon_out)
 {
-    lv_obj_t *button = epd_app_button(parent, 0, 0, 64, 64, "", callback, data);
+    lv_obj_t *button = epd_app_button(parent, 0, 0, epd_ui_touch(64), epd_ui_touch(64), "",
+                                      callback, data);
     lv_obj_set_style_border_width(button, 0, 0);
     lv_obj_set_style_border_width(button, 0, LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(button, LV_OPA_TRANSP, 0);
@@ -103,12 +104,20 @@ static void layout(musicol_page_t *page)
     int bar_y = row_y - gap - bar_height;
     int times_y = bar_y - epd_ui_px(8) - line;
 
-    /* 中间：歌词区（占位文本居中）。 */
+    /* 中间：歌词区，五行垂直居中排布，当前句固定在第 3 行。 */
     int lyrics_height = LV_MAX(0, times_y - gap - y);
     lv_obj_set_pos(page->lyrics, area.x1, y);
     lv_obj_set_size(page->lyrics, width, lyrics_height);
-    lv_obj_set_width(page->lyrics_text, width - gap * 2);
-    lv_obj_center(page->lyrics_text);
+    int lyric_row = lv_font_get_line_height(epd_app_font_role(EPD_FONT_BODY)) +
+                    epd_ui_px(10);
+    /* 子对象坐标相对歌词容器，不要再叠加 area.y1。 */
+    int lyric_top = (lyrics_height - lyric_row * MUSICOL_LYRIC_ROWS) / 2;
+    if (lyric_top < 0) lyric_top = 0;
+    for (int i = 0; i < MUSICOL_LYRIC_ROWS; ++i)
+    {
+        lv_obj_set_pos(page->lyric_lines[i], gap, lyric_top + i * lyric_row);
+        lv_obj_set_size(page->lyric_lines[i], width - gap * 2, lyric_row);
+    }
 
     lv_obj_set_pos(page->elapsed, area.x1, times_y);
     lv_obj_set_size(page->elapsed, width / 2, line);
@@ -164,11 +173,119 @@ static void status_apply(musicol_page_t *page, const musicol_snapshot_t *snapsho
     lv_obj_remove_flag(page->status, LV_OBJ_FLAG_HIDDEN);
 }
 
+/* 曲目、封面、歌词、时间都只在对应数据变化时写入控件，避免整屏 invalidate。 */
+static void format_time(char *text, size_t capacity, uint32_t seconds)
+{
+    if (seconds > 99u * 60u + 59u) seconds = 99u * 60u + 59u;
+    rt_snprintf(text, capacity, "%02u:%02u", (unsigned)(seconds / 60u),
+                (unsigned)(seconds % 60u));
+}
+
+static void elapsed_apply(musicol_page_t *page, uint32_t seconds)
+{
+    char text[8];
+    format_time(text, sizeof(text), seconds);
+    epd_app_text(page->elapsed, text);
+}
+
+static void track_apply(musicol_page_t *page, const musicol_track_t *track)
+{
+    epd_app_text(page->track, track->title[0] ? track->title : epd_get_str(musicol_track));
+    epd_app_text(page->artist,
+                 track->artist[0] ? track->artist : epd_get_str(musicol_artist_unknown));
+    epd_app_text(page->album,
+                 track->album[0] ? track->album : epd_get_str(musicol_album_unknown));
+    if (track->duration_ms)
+    {
+        char text[8];
+        format_time(text, sizeof(text), (track->duration_ms + 500u) / 1000u);
+        epd_app_text(page->duration, text);
+    }
+    else
+    {
+        epd_app_text(page->duration, "--:--");
+    }
+}
+
+/* 有封面就换成解码好的 L8 图；没有就保留音乐图标占位。 */
+static void cover_apply(musicol_page_t *page, const musicol_track_t *track)
+{
+    if (track && track->cover_px)
+    {
+        lv_image_set_src(page->cover_icon, &track->cover);
+        lv_obj_set_size(page->cover_icon, track->cover_px, track->cover_px);
+    }
+    else
+    {
+        const lv_image_dsc_t *icon =
+            musicol_icon(MUSICOL_ICON_MUSIC_LARGE, epd_ui_scale_percent());
+        lv_image_set_src(page->cover_icon, icon);
+        lv_obj_set_size(page->cover_icon, icon->header.w, icon->header.h);
+    }
+    lv_obj_center(page->cover_icon);
+}
+
+/* 五行滚动歌词：当前句固定在第 3 行，黑色加粗；上下文用灰色。
+ * 只在行变化时写入，五行文本一次换完，不会逐秒刷新。 */
+static void lyric_apply(musicol_page_t *page, const musicol_snapshot_t *snapshot)
+{
+    const musicol_track_t *track = snapshot->track;
+    int center = -1;
+    if (track && track->lyric_count)
+        center = snapshot->lyric_line < 0 ? 0 : snapshot->lyric_line;
+
+    const lv_font_t *normal = epd_app_font_role(EPD_FONT_BODY);
+    const lv_font_t *current_font = epd_app_font_style(EPD_FONT_BODY, EPD_FONT_STYLE_BOLD);
+    const int middle = MUSICOL_LYRIC_ROWS / 2;
+    for (int i = 0; i < MUSICOL_LYRIC_ROWS; ++i)
+    {
+        lv_obj_t *label = page->lyric_lines[i];
+        const char *text = "";
+        bool current = false;
+        if (center < 0)
+        {
+            if (i == middle) text = epd_get_str(musicol_no_lyrics);
+        }
+        else
+        {
+            int index = center + i - middle;
+            if (index >= 0 && index < track->lyric_count)
+            {
+                text = track->lyric[index].text;
+                current = index == center;
+            }
+        }
+        epd_app_text(label, text);
+        lv_obj_set_style_text_font(label, current ? current_font : normal, 0);
+        lv_obj_set_style_text_color(label, current ? lv_color_black() : lv_color_hex(0x666666),
+                                    0);
+    }
+}
+
+static void content_apply(musicol_page_t *page, const musicol_snapshot_t *snapshot, bool force)
+{
+    const musicol_track_t *track = snapshot->track;
+    if (force || track != page->shown_track)
+    {
+        page->shown_track = track;
+        if (track) track_apply(page, track);
+        cover_apply(page, track);
+        page->shown_lyric = -2; /* 让下面的歌词分支必定执行一次 */
+    }
+    if (page->shown_lyric != snapshot->lyric_line)
+    {
+        page->shown_lyric = snapshot->lyric_line;
+        lyric_apply(page, snapshot);
+        elapsed_apply(page, snapshot->position_s);
+    }
+}
+
 static void status_update(musicol_page_t *page, const musicol_snapshot_t *snapshot)
 {
     if (page->shown_revision == snapshot->revision) return;
     status_apply(page, snapshot);
     play_icon_update(page, snapshot);
+    content_apply(page, snapshot, false);
     page->shown_revision = snapshot->revision;
 }
 
@@ -191,13 +308,15 @@ static void localize(musicol_page_t *page)
     updated &= epd_app_text(page->track, epd_get_str(musicol_track));
     updated &= epd_app_text(page->artist, epd_get_str(musicol_artist_unknown));
     updated &= epd_app_text(page->album, epd_get_str(musicol_album_unknown));
-    updated &= epd_app_text(page->lyrics_text, epd_get_str(musicol_no_lyrics));
+    updated &= epd_app_text(page->lyric_lines[MUSICOL_LYRIC_ROWS / 2],
+                            epd_get_str(musicol_no_lyrics));
     updated &= epd_app_text(page->elapsed, "00:00");
     updated &= epd_app_text(page->duration, "--:--");
     status_apply(page, &snapshot);
     layout(page);
     if (updated) page->locale_revision = revision;
     play_icon_update(page, &snapshot);
+    content_apply(page, &snapshot, true);
     page->shown_revision = snapshot.revision;
 }
 
@@ -238,7 +357,7 @@ static lv_obj_t *screen_prepare(musicol_page_t *page)
     lv_obj_set_style_text_font(screen, epd_app_font(), 0);
     page->screen = screen;
     page->back = epd_app_back_button(screen);
-    page->title = epd_app_label(screen, "", 104, 81, 540, epd_app_font_role(EPD_FONT_TITLE));
+    page->title = epd_app_label(screen, "", 0, 0, 0, epd_app_font_role(EPD_FONT_TITLE));
     return screen;
 }
 
@@ -246,7 +365,7 @@ static void page_create(musicol_page_t *page)
 {
     lv_obj_t *screen = screen_prepare(page);
 
-    page->cover = epd_app_panel(screen, 0, 0, 220, 220);
+    page->cover = epd_app_panel(screen, 0, 0, epd_ui_px(220), epd_ui_px(220));
     lv_obj_set_style_border_width(page->cover, 1, 0);
     lv_obj_set_style_border_color(page->cover, lv_color_hex(0x666666), 0);
     lv_obj_set_style_clip_corner(page->cover, true, 0);
@@ -254,31 +373,37 @@ static void page_create(musicol_page_t *page)
                                                              epd_ui_scale_percent()), 0, 0);
 
     int line = lv_font_get_line_height(epd_app_font_role(EPD_FONT_SMALL));
-    page->track = label_create(screen, 0, 0, 620, 48, EPD_FONT_TITLE);
+    /* 尺寸与位置统一由 layout() 按内容区计算，创建时只给 0。 */
+    page->track = label_create(screen, 0, 0, 0, 0, EPD_FONT_TITLE);
     lv_obj_set_style_text_align(page->track, LV_TEXT_ALIGN_CENTER, 0);
-    page->artist = label_create(screen, 0, 0, 620, line, EPD_FONT_SMALL);
+    page->artist = label_create(screen, 0, 0, 0, line, EPD_FONT_SMALL);
     lv_obj_set_style_text_align(page->artist, LV_TEXT_ALIGN_CENTER, 0);
-    page->album = label_create(screen, 0, 0, 620, line, EPD_FONT_SMALL);
+    page->album = label_create(screen, 0, 0, 0, line, EPD_FONT_SMALL);
     lv_obj_set_style_text_align(page->album, LV_TEXT_ALIGN_CENTER, 0);
-    page->status = label_create(screen, 0, 0, 620, line, EPD_FONT_SMALL);
+    page->status = label_create(screen, 0, 0, 0, line, EPD_FONT_SMALL);
     lv_obj_set_style_text_align(page->status, LV_TEXT_ALIGN_CENTER, 0);
 
-    /* 歌词占位区：透明容器，文本在其中居中。 */
-    page->lyrics = epd_app_panel(screen, 0, 0, 620, 100);
+    /* 歌词区：透明容器，五行文本由 layout() 定位，当前句加粗。 */
+    page->lyrics = epd_app_panel(screen, 0, 0, 0, 0);
     lv_obj_set_style_bg_opa(page->lyrics, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(page->lyrics, 0, 0);
-    page->lyrics_text = epd_app_centered_label(page->lyrics, "", 0, 0, 560,
-                                               epd_app_font_role(EPD_FONT_BODY));
-    lv_label_set_long_mode(page->lyrics_text, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_align(page->lyrics_text, LV_TEXT_ALIGN_CENTER, 0);
+    for (int i = 0; i < MUSICOL_LYRIC_ROWS; ++i)
+    {
+        lv_obj_t *lyric = epd_app_label(page->lyrics, "", 0, 0, 0,
+                                        epd_app_font_role(EPD_FONT_BODY));
+        lv_label_set_long_mode(lyric, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(lyric, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(lyric, lv_color_hex(0x666666), 0);
+        page->lyric_lines[i] = lyric;
+    }
 
-    page->elapsed = label_create(screen, 0, 0, 280, line, EPD_FONT_SMALL);
-    page->duration = label_create(screen, 0, 0, 280, line, EPD_FONT_SMALL);
+    page->elapsed = label_create(screen, 0, 0, 0, line, EPD_FONT_SMALL);
+    page->duration = label_create(screen, 0, 0, 0, line, EPD_FONT_SMALL);
     lv_obj_set_style_text_align(page->duration, LV_TEXT_ALIGN_RIGHT, 0);
 
     /* 进度条只有底槽：快照里没有播放位置，接入前保持 0 进度。动态模块不能
      * 引用未导出的 lv_bar_*，所以用平台导出的 panel 画一条圆角灰槽。 */
-    page->progress = epd_app_panel(screen, 0, 0, 620, 8);
+    page->progress = epd_app_panel(screen, 0, 0, 0, 0);
     lv_obj_set_style_border_width(page->progress, 0, 0);
     lv_obj_set_style_bg_color(page->progress, lv_color_hex(0x666666), 0);
     lv_obj_set_style_radius(page->progress, LV_RADIUS_CIRCLE, 0);
@@ -311,6 +436,8 @@ static void page_message(gui_app_msg_type_t message)
         page->playing = -1;
         page->locale_revision = epd_locale_revision() - 1u;
         page->shown_revision = 0;
+        page->shown_track = NULL;
+        page->shown_lyric = -2;
         localize(page);
         s_page = page;
         /* 只订阅设置变化。EPD_SERVICE_UI_DISPLAY 在每帧面板刷新后发出，而本页

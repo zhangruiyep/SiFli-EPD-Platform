@@ -9,6 +9,16 @@ cwd = GetCurrentDir()
 http = os.path.join(cwd, '..', 'common', 'http')
 objects = DefineGroup('musicol', Glob('src/*.c'), depend=[''],
                       CPPPATH=[cwd, http], CPPDEFINES=['BUILD_DLMODULE', 'HAVE_CCONFIG_H'])
+# cJSON 的分配器钩子只在本模块内生效，避免改动固件里其他使用者的行为。
+json_source = os.path.join(cwd, '..', '..', 'SiFli-SDK', 'external', 'cJSON-1.7.17')
+json_output = os.path.join(cwd, 'output', 'json')
+json_env = GetCurrentEnv().Clone()
+json_env.AppendUnique(CPPPATH=[json_source],
+                      CPPDEFINES=[('malloc', 'musicol_json_default_malloc'),
+                                  ('free', 'rt_free'),
+                                  ('realloc', 'musicol_json_default_realloc')])
+objects += json_env.Object(target=os.path.join(json_output, 'cJSON.o'),
+                           source=os.path.join(json_source, 'cJSON.c'))
 objects += SConscript(os.path.join(http, 'SConscript'),
                       variant_dir=os.path.join(cwd, 'output', 'http'), duplicate=0)
 from i18n import add_module_resources

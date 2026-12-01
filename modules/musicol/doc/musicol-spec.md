@@ -12,7 +12,8 @@
 - 音频源：`music.163.com` 外链，设备侧解析 302 得到 CDN 地址，再用明文 HTTP（80）流式取流。
 - 只支持带 `Content-Length` 的音频：起播前必须以长度初始化解码器。
 - 断流后按 `Range: bytes=<received>-` 续传，不从头重播。
-- 非目标：歌单/搜索/账号、播放进度、音量、本地文件、多曲切换、TLS 优先。
+- 起播前一次性预取歌曲详情、LRC 歌词、封面与歌单；播放中不再发 HTTP。
+- 非目标：歌单切换/搜索/账号、音量、本地文件、多曲切换、TLS 优先。
 
 ## 2. 页面与交互
 
@@ -20,16 +21,16 @@
 
 | 区域 | 内容 |
 | --- | --- |
-| 顶部 | 居中方形封面框（`MUSIC_LARGE` 图标占位）+ 歌名（TITLE）+ 歌手/专辑（SMALL），均居中；状态行默认隐藏，仅 `ERROR` 时在专辑下方显示原因 |
-| 中间 | 歌词容器，居中显示「暂无歌词」占位 |
-| 底部 | `00:00` / `--:--`、只读进度槽（灰底、值恒为 0）、播放列表 / 上一曲 / 播放暂停 / 下一曲 / 停止五个图标按钮 |
+| 顶部 | 居中方形封面（按显示像素请求七牛 `imageView&thumbnail=WxH&type=jpg`，硬件 JPEGD 解码后以 L8 显示）+ 歌名（TITLE）+ 歌手/专辑（SMALL），均居中；缺元数据时显示「未知歌曲/未知歌手/未知专辑」，封面回退 `MUSIC_LARGE` 图标；状态行默认隐藏，仅 `ERROR` 时在专辑下方显示原因 |
+| 中间 | 5 行滚动歌词：当前句固定第 3 行、黑色加粗，上下各两行灰色；无歌词时第 3 行显示「暂无歌词」 |
+| 底部 | 当前时间 / 总时长（来自歌曲详情的 `duration`）、只读进度槽（灰底、值恒为 0）、播放列表 / 上一曲 / 播放暂停 / 下一曲 / 停止五个图标按钮 |
 
 | 操作 | 行为 |
 | --- | --- |
 | 播放 | 空闲时 `musicol_command(MUSICOL_CMD_PLAY)` 入队，立即发布 `CONNECTING`；服务已在连接/播放中则忽略；主按钮图标随状态在播放/暂停间切换 |
 | 暂停/继续 | 播放中点击置 `s_pause` 并由服务在块边界断连；暂停后再点清标志并按 `Range` 续传 |
 | 停止 | `musicol_command(MUSICOL_CMD_STOP)`：不入队，置取消位 `s_stop`，进行中的取流尽快结束 |
-| 占位按钮 | 播放列表、上一曲、下一曲去掉 `CLICKABLE`，无事件；封面、歌手/专辑、歌词、进度条为静态占位（快照只有 `revision/state/error`，没有播放位置、时长与曲目元数据） |
+| 占位按钮 | 播放列表、上一曲、下一曲去掉 `CLICKABLE`，无事件；歌单只预取不开放切歌。进度槽仍只画灰底（动态模块不能引用未导出的 `lv_bar_*`），但时间与歌词已随播放推进 |
 | 离开页面 | `ONSTOP` 时同样发停止并注销监听 |
 
 图标为 musicol 私有图集：`assets/controls/*.svg`（MingCute 3.0.2）+ `assets/generate_controls.cjs` 生成 `src/musicol_icons.c/.h`，按 `epd_ui_scale_percent()` 的 90/95/100/110/120 五档预生成 I4 位图，由 `musicol_icon(id, scale)` 取用；不复用 music 模块的私有符号，也不改平台图标清单。
@@ -46,6 +47,8 @@
 | `musicol_service.c` | 后台服务：命令队列、状态快照、网络等待、播放主循环、重试/续传 |
 | `musicol_stream.c` | 取流回调：响应头校验、取消、ring 写入与 pacing |
 | `musicol_http.c` | 请求构造：302 探测回调、音频流请求（含 Range） |
+| `musicol_meta.c` | 歌曲详情 / LRC 歌词 / 歌单预取与解析（cJSON 节点用 PSRAM 分配器） |
+| `musicol_cover.c` | 封面缩略图下载、硬件 JPEGD 解码、EPIC 4 级抖动并展开为 L8 |
 | `musicol_player.c` | 解码器：结束回调、`mp3ctrl_open_ringbuffer` + `mp3ctrl_play` |
 | `musicol_util.c` | 时钟、URL 解析、大小写不敏感比较、重定向解析 |
 | `musicol_ui.c` | 页面、布局、本地化、状态刷新、按钮事件 |
@@ -68,9 +71,9 @@
 
 ## 4. 状态快照
 
-- `musicol_snapshot_t { revision, state, error }`，服务线程写、UI 线程读，`musicol_snapshot_get()` 在关中断区内整块复制。
-- `publish()` 只在 state/error 变化时 `revision + 1` 并 `epd_service_ui_request()`。
-- UI 侧 `shown_revision` 相同则跳过文本刷新；页面切到前台（`ONRESUME`）也会重新 `localize()`。
+- `musicol_snapshot_t { revision, state, error, position_s, lyric_line, track }`，服务线程写、UI 线程读，`musicol_snapshot_get()` 在关中断区内整块复制。
+- `publish()` 在 state/error 或歌词行变化时 `revision + 1` 并 `epd_service_ui_request()`；解码回调每秒上报已播秒数，行号不变不发布，因此不会每秒刷新。
+- UI 侧 `shown_revision` 相同则跳过刷新；曲目指针变化才重设封面/曲目信息，歌词只在该行变化时重写五行文本。
 
 ## 5. 不变量与关键参数
 
@@ -103,6 +106,13 @@ resume 1/30 at=24576 → http done ok=1 (body 收满) → tail done → play don
 ```
 pause ring=10774 at=51845 ms=... → resume at=51845 ring=10774 ms=... → resume 2/30 at=51845
 ```
+
+```
+track "..." lyric=N cover=220 → cover ready 220x220 -> 220 → playlist "..." tracks=N
+```
+
+- `get ...`：预取的四个请求（歌单、详情、歌词、封面）各一行；封面只有 `bytes=8xxx` 量级才说明七牛转码生效（`?param=` 回 PNG 时约 75 KB）。
+- `cover ready 220x220` 与其后的 `track ... cover=220` 表示 JPEGD 解码成功；失败会打 `cover ... failed` 并降级为图标。
 
 - `playback open buffered` 是 open 吃掉 ID3 后的余量（24 KiB 首段约 18.6 KB），过低说明首段或 ID3 需要复查。
 - `header reject`：状态非 200/206，或续传拿到 200（会重发全量）。
@@ -138,4 +148,5 @@ scons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards 
 - 错误码分层：`-RT_ENOMEM` → `MEMORY`，非零 `status` → `HTTP`，其余 → `NETWORK`；实现已就位，真机尚未触发失败场景。
 - `STREAM_WORK_SRAM` 不能为 0：lwip `netconn_gethostbyname()` 在流式作用域内 `rt_malloc`，额度 0 会直接 `ERR_MEM`。
 - 首段 24 KiB 与 ID3：解码器 open 会消耗 ID3 标签（实测 24576 → 18646）。若某曲 ID3（含封面）超过 24 KiB，open 仍可能在 ring 上阻塞，届时需先探测 ID3 长度再定首段。
-- R4/R5：播放前预取歌词/封面/歌单、连续播放 60 s 验收，见 `musicol-development-plan.md`。
+- R4 已完成：起播前预取详情/歌词/封面/歌单，封面走七牛 JPEG 缩略图 + 硬件解码，歌词 5 行滚动；播放中零 HTTP。
+- R5：连续播放 60 s 验收，见 `musicol-development-plan.md`。

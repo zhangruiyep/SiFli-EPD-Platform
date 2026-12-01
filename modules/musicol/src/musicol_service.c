@@ -41,6 +41,16 @@ static void publish(int state, int error)
     if (changed && s_service) epd_service_ui_request(s_service, 0);
 }
 
+/* 强制发布一次：即使 state/error 没变也要让 UI 看到新的曲目/歌词位置。 */
+static void publish_now(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    s_working.revision = s_published.revision + 1u;
+    s_published = s_working;
+    rt_hw_interrupt_enable(level);
+    if (s_service) epd_service_ui_request(s_service, 0);
+}
+
 static int current_error(void)
 {
     rt_base_t level = rt_hw_interrupt_disable();
@@ -88,6 +98,48 @@ bool musicol_cancelled(void)
 bool musicol_paused(void)
 {
     return s_pause;
+}
+
+/* R4：播放前一次性取曲目/歌词/封面/歌单，播放过程中不再发 HTTP。
+ * 曲目固定，成功后就复用；每次起播只把进度与歌词行归零。 */
+static void prefetch_metadata(void)
+{
+    if (!s_working.track)
+    {
+        musicol_playlist_prefetch();
+        s_working.track =
+            musicol_track_load(MUSICOL_SONG_ID, epd_ui_px(MUSICOL_COVER_DESIGN_PX));
+    }
+    s_working.position_s = 0;
+    s_working.lyric_line = -1;
+    publish_now();
+}
+
+/* 解码回调每秒上报已播秒数。只有歌词行变化时才发布快照，避免每秒整屏重绘。 */
+void musicol_position_update(uint32_t seconds)
+{
+    int line = -1;
+    rt_base_t level = rt_hw_interrupt_disable();
+    const musicol_track_t *track = s_working.track;
+    if (track && track->lyric_count)
+    {
+        uint32_t ms = seconds * 1000u;
+        for (unsigned i = 0; i < track->lyric_count; ++i)
+        {
+            if (track->lyric[i].ms > ms) break;
+            line = (int)i;
+        }
+    }
+    bool changed = line != s_working.lyric_line;
+    s_working.position_s = seconds;
+    if (changed)
+    {
+        s_working.lyric_line = line;
+        s_working.revision = s_published.revision + 1u;
+        s_published = s_working;
+    }
+    rt_hw_interrupt_enable(level);
+    if (changed && s_service) epd_service_ui_request(s_service, 0);
 }
 
 bool musicol_command(int command)
@@ -209,6 +261,8 @@ static void play_track(void)
     }
     else
     {
+        prefetch_metadata();
+
         musicol_url_t source, cdn = {0};
         bool cdn_valid = false, head_ok = false;
 

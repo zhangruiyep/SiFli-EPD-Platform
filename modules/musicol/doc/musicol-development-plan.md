@@ -56,8 +56,7 @@ P1、R2、R3 均已修复，真机验证通过；播放页 UI 重排完成，下
 
 ### 0.4 下一步
 
-1. R4：播放前预取歌词/封面/歌单，播放中零 HTTP。
-2. R5：N0 验收，连续播放 60 s 无卡顿、无 `no more data`。
+1. R5：N0 验收，连续播放 60 s 无卡顿、无 `no more data`。
 
 ## 1. 阶段进度
 
@@ -68,13 +67,18 @@ P1、R2、R3 均已修复，真机验证通过；播放页 UI 重排完成，下
 | R2 | 修正播放因果、去掉冗余请求 | ✅ 已完成（`17-37-00` 验证） |
 | R3 | 流控与恢复（背压、暂停断连 + Range、错误码） | ✅ 已完成（`17-52-06` 验证） |
 | UI | 播放页重排 + 私有图标集 + 占位控件 | ✅ 已完成（`13-44-01` 验证） |
-| R4 | 播放前预取歌词/封面/歌单，播放中零 HTTP | ⏳ 未开始 |
+| R4 | 播放前预取歌词/封面/歌单，播放中零 HTTP | ✅ 已完成（真机验证：封面/五行歌词/占位） |
 | R5 | N0 验收：连续播放 60 s 无卡顿、无 `no more data` | ⏳ 未开始 |
 
 R2 已完成：删除 musicol 自己的冗余 DNS 解析；去掉 warm-up 请求；CDN URL 整曲复用且失效时回退重走 302；
 起播改为「302 → 首段 `Range: bytes=0-24575`（拿总长 + 填 ring 开头）→ 开解码器 → `Range: bytes=24576-` 续传」，
 不再靠「半环预缓冲后主动 COMPLETE」触发起播。`STREAM_WORK_SRAM=0` 经真机证明会打断 DNS，已回滚。
 R3 把首段从 8 KiB 提到 24 KiB，并实现暂停即断连 + Range 续传与错误码分层。
+R4 在起播前一次性取歌曲详情、LRC 歌词、封面与歌单：曲目固定 `33894312`，歌单预取热歌榜 `3778678`（只预取不开放切歌）。
+封面按 UI 实际显示像素（220）要七牛 `imageView&thumbnail=220x220&type=jpg` 缩略图——网易云 `?param=WxH`
+会按原图格式返回（PNG 原图仍回 PNG），硬件 JPEGD 解不了；`type=jpg` 强制转码后约 8 KB。解码结果由 EPIC
+抖动成 4 级灰再展开为 L8，直接作为 LVGL 图像源。歌词 5 行滚动，当前句固定第 3 行、黑色加粗，上下灰色。
+播放中仅解码回调每秒上报秒数，行号变化才发布 revision。
 
 ## 2. 已确认事实
 
@@ -99,10 +103,12 @@ R3 把首段从 8 KiB 提到 24 KiB，并实现暂停即断连 + Range 续传与
 | 重试 | 新连接最多 3 次；退避 2/4/8/16 s；额度类失败单独错误码 |
 | 切歌 | 立即静音 → cancel 旧流 → 等 perform 返回 → close 解码器/清 ring → 新流 |
 | 暂停 | 在块边界立即 COMPLETE 断连（HTTP 引擎无法挂起 socket），恢复按 `received` 发 Range 续传 |
-| UI 刷新 | 按歌词句刷新，不逐字、不做 300 ms 轮询、不主动 `lv_refresh` |
-| 预取 | 歌词/封面/歌单在播放前取完，播放中零 HTTP |
+| UI 刷新 | 按歌词句刷新，不逐字、不做 300 ms 轮询、不主动 `lv_refresh`；歌词区 5 行，只有行变化时重写 |
+| 预取 | 歌词/封面/歌单在播放前取完，播放中零 HTTP；曲目固定、歌单只预取不切歌 |
+| 封面 | 按显示像素请求 `imageView&thumbnail=WxH&type=jpg`（强制 JPEG），硬件 JPEGD → EPIC 4 级抖动 → L8 |
+| 布局 | 控件位置/尺寸全部由 `epd_ui_content_area()` + `epd_ui_px/epd_ui_touch` 计算，不写死屏幕坐标 |
 | 额度 | HTTP 侧保持明文 64 KiB / TLS 256 KiB + 8 KiB SRAM（`STREAM_WORK_SRAM` 是 DNS 的唯一额度来源） |
-| 后续顺序 | P1、R2、R3 已完成；下一步 R4 → R5 |
+| 后续顺序 | P1、R2、R3、R4 已完成；下一步 R5 |
 
 ## 4. 架构与模块
 
@@ -114,6 +120,8 @@ R3 把首段从 8 KiB 提到 24 KiB，并实现暂停即断连 + Range 续传与
 | `musicol_stream.c` | `epd_http_stream_perform` → ring；水位背压、Range 续传、起播判定 |
 | `musicol_player.c` | ring 生命周期与 `mp3ctrl_open_ringbuffer/play/close` |
 | `musicol_cache.c` / `musicol_ne.c` | 歌词/封面/歌单缓存与网易云协议解析（纯函数） |
+| `musicol_meta.c` | 歌曲详情/LRC 歌词/歌单预取与解析（cJSON 走 PSRAM 分配器） |
+| `musicol_cover.c` | 封面缩略图下载、硬件 JPEGD 解码、EPIC 抖动成 L8 |
 | `musicol_ui.c` | 只读快照、发命令、单步刷新 |
 
 worker：`app_service_start`，栈 24576（PSRAM），`MUSICOL_PRIO_NET=20`（app_service 只接受 ≥20，main=19 无法取更高），网络任务。

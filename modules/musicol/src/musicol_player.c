@@ -5,8 +5,10 @@
 int decoder_event(audio_server_callback_cmt_t command, void *userdata, uint32_t reserved)
 {
     (void)userdata;
-    (void)reserved;
-    if (command == as_callback_cmd_play_to_end) musicol_play_end_set();
+    if (command == as_callback_cmd_play_to_end)
+        musicol_play_end_set();
+    else if (command == as_callback_cmd_user)
+        musicol_position_update(reserved); /* reserved 为已播秒数，每秒回调一次 */
     return 0;
 }
 

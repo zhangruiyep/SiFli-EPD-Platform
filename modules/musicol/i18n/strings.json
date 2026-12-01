@@ -2,7 +2,7 @@
   "locales": ["zh_cn", "en_us"],
   "strings": {
     "musicol_title": {"zh_cn": "在线音乐", "en_us": "Online Music"},
-    "musicol_track": {"zh_cn": "测试音频：SoundHelix Song 1", "en_us": "Test track: SoundHelix Song 1"},
+    "musicol_track": {"zh_cn": "未知歌曲", "en_us": "Unknown song"},
     "musicol_play": {"zh_cn": "播放", "en_us": "Play"},
     "musicol_pause": {"zh_cn": "暂停", "en_us": "Pause"},
     "musicol_resume": {"zh_cn": "继续", "en_us": "Resume"},
