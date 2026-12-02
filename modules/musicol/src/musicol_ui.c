@@ -2,7 +2,7 @@
 /* 页面：正在播放布局、本地化、状态刷新与按钮事件。
  * 布局参照 music 应用的正在播放页：顶部封面与曲目信息，中间歌词，
  * 底部进度与控制。数据来自服务预取的快照：曲目/封面/歌词按快照更新，
- * 歌词只在行变化时刷新；上一曲/下一曲/播放列表仍未开放（只预取歌单）。 */
+ * 歌词只在行变化时刷新；列表按钮打开歌单子页，上一曲/下一曲按当前下标切歌。 */
 #include "musicol_internal.h"
 #include "musicol_icons.h"
 
@@ -345,6 +345,24 @@ static void stop_clicked(lv_event_t *event)
     musicol_command(MUSICOL_CMD_STOP);
 }
 
+static void queue_clicked(lv_event_t *event)
+{
+    (void)event;
+    musicol_list_open();
+}
+
+static void previous_clicked(lv_event_t *event)
+{
+    (void)event;
+    musicol_command_prev();
+}
+
+static void next_clicked(lv_event_t *event)
+{
+    (void)event;
+    musicol_command_next();
+}
+
 static lv_obj_t *screen_prepare(musicol_page_t *page)
 {
     gui_app_close_anim();
@@ -409,20 +427,17 @@ static void page_create(musicol_page_t *page)
     lv_obj_set_style_radius(page->progress, LV_RADIUS_CIRCLE, 0);
 
     unsigned scale = epd_ui_scale_percent();
-    /* 播放列表、上一曲、下一曲都还没有真实数据，只占位，不响应点击。 */
+    /* R6：列表打开歌单子页，上一曲/下一曲按当前下标切歌（首尾循环）。 */
     page->queue_button = icon_button(screen, musicol_icon(MUSICOL_ICON_QUEUE, scale),
-                                     NULL, NULL, NULL);
-    lv_obj_remove_flag(page->queue_button, LV_OBJ_FLAG_CLICKABLE);
+                                     queue_clicked, page, NULL);
     page->previous_button = icon_button(screen, musicol_icon(MUSICOL_ICON_PREVIOUS, scale),
-                                        NULL, NULL, NULL);
-    lv_obj_remove_flag(page->previous_button, LV_OBJ_FLAG_CLICKABLE);
+                                        previous_clicked, page, NULL);
     page->play_button = icon_button(screen, musicol_icon(MUSICOL_ICON_PLAY_LARGE, scale),
                                     play_clicked, page, &page->play_icon);
     lv_obj_set_style_border_width(page->play_button, epd_ui_px(2), 0);
     lv_obj_set_style_border_color(page->play_button, lv_color_black(), 0);
     page->next_button = icon_button(screen, musicol_icon(MUSICOL_ICON_NEXT, scale),
-                                    NULL, NULL, NULL);
-    lv_obj_remove_flag(page->next_button, LV_OBJ_FLAG_CLICKABLE);
+                                    next_clicked, page, NULL);
     page->stop_button = icon_button(screen, musicol_icon(MUSICOL_ICON_STOP, scale),
                                     stop_clicked, page, NULL);
 }

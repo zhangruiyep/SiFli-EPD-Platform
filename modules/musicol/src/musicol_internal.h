@@ -32,7 +32,8 @@ unsigned long musicol_ms(void);
  * used on purpose: the CDN serves the same bytes without TLS, which removes
  * the handshake stall seen on this link. */
 #define MUSICOL_PRIMARY_HOST "music.163.com"
-#define MUSICOL_PRIMARY_PATH "/song/media/outer/url?id=33894312.mp3"
+/* 播放地址按当前曲目拼出；固定曲只作歌单加载失败时的兜底。 */
+#define MUSICOL_OUTER_PATH_FMT "/song/media/outer/url?id=%s.mp3"
 /* The HTTP transport selects plaintext from the port alone. */
 #define MUSICOL_PLAIN_PORT 80u
 #define MUSICOL_TLS_PORT 0u
@@ -71,17 +72,21 @@ unsigned long musicol_ms(void);
 #define MUSICOL_WAIT_NETWORK_MS 10000
 #define MUSICOL_TAIL_WAIT_MS 30000
 
-/* R4 预取：曲目与歌单固定（暂不开放切歌）。封面按实际显示尺寸向网易云
+/* R6：歌单固定 3778678，向服务端只请求前 MUSICOL_PLAYLIST_MAX 首
+ * （n=…&s=0 是服务端限额，不是本地截断）。封面按实际显示尺寸向网易云
  * 要缩略图（?param=WxH），避免下载原图再在本地缩小。 */
 #define MUSICOL_SONG_ID "33894312"
 #define MUSICOL_PLAYLIST_ID 3778678u
-#define MUSICOL_PLAYLIST_PREFETCH 20u
+#define MUSICOL_PLAYLIST_MAX 20
+#define MUSICOL_SONG_ID_MAX 24
 #define MUSICOL_COVER_DESIGN_PX 220u
 #define MUSICOL_TEXT_MAX 96
 #define MUSICOL_LYRIC_MAX 96
 #define MUSICOL_LYRIC_TEXT_MAX 96
 /* 播放页歌词区显示的行数：当前句固定在第 3 行，其余为上下文。 */
 #define MUSICOL_LYRIC_ROWS 5
+/* 列表页单页最多行数；实际行数按内容区高度计算。 */
+#define MUSICOL_LIST_ROWS_MAX 10
 
 typedef struct
 {
@@ -122,6 +127,17 @@ enum
     MUSICOL_CMD_STOP,
     MUSICOL_CMD_PAUSE,
     MUSICOL_CMD_RESUME,
+    /* 列表页打开时补一次歌单加载；已加载时服务直接复用。 */
+    MUSICOL_CMD_LOAD_PLAYLIST,
+};
+
+/* 歌单加载状态；UI 只读，服务线程写。 */
+enum
+{
+    MUSICOL_PLAYLIST_IDLE = 0,
+    MUSICOL_PLAYLIST_LOADING,
+    MUSICOL_PLAYLIST_READY,
+    MUSICOL_PLAYLIST_FAILED,
 };
 
 typedef struct
@@ -129,6 +145,23 @@ typedef struct
     uint32_t ms;
     char text[MUSICOL_LYRIC_TEXT_MAX];
 } musicol_lyric_line_t;
+
+/* 歌单条目只保留列表与播放需要的字段。id 在 JSON 里是 number，不能直接当
+ * 字符串用，所以转成十进制字符串保存（歌曲 id 均小于 2^32）。 */
+typedef struct
+{
+    char id[MUSICOL_SONG_ID_MAX];
+    char title[MUSICOL_TEXT_MAX];
+    char artist[MUSICOL_TEXT_MAX];
+} musicol_song_t;
+
+/* 整份歌单一块 PSRAM：成功加载后本次会话不再替换指针，UI 可以安全地持有快照里的引用。 */
+typedef struct
+{
+    char name[MUSICOL_TEXT_MAX];
+    int count;
+    musicol_song_t songs[MUSICOL_PLAYLIST_MAX];
+} musicol_playlist_t;
 
 /* 一首歌的全部可显示数据，整块分配在 PSRAM：封面像素紧跟结构体之后并按
  * 64 字节对齐。track 只由服务线程创建，发布后只读。 */
@@ -156,6 +189,9 @@ typedef struct
     uint32_t position_s;
     int lyric_line;
     const musicol_track_t *track;
+    /* R6：歌单快照与当前下标；playlist 为 NULL 表示尚未加载成功。 */
+    const musicol_playlist_t *playlist;
+    int song_index;
 } musicol_snapshot_t;
 
 void musicol_snapshot_get(musicol_snapshot_t *out);
@@ -172,8 +208,16 @@ void musicol_abort(void);
 void musicol_play_end_set(void);
 /* UI 线程置位；服务线程与 HTTP 回调只读。 */
 bool musicol_paused(void);
-/* UI 线程投递命令；返回 false 表示命令没有送达（服务未运行）。 */
+/* UI 线程投递命令；返回 false 表示命令没有送达（服务未运行）。
+ * STOP/PAUSE/RESUME 只改标志，PLAY 与 LOAD_PLAYLIST 进入命令队列。 */
 bool musicol_command(int command);
+/* 切歌不排队：UI 只更新目标并取消当前流，服务在本次取流退出后处理，
+ * 连续点击只保留最后一次。 */
+bool musicol_command_play_index(int index);
+bool musicol_command_prev(void);
+bool musicol_command_next(void);
+/* 打开歌单列表子页（UI 线程）。 */
+void musicol_list_open(void);
 
 /* ---- R4：播放前一次性预取元数据/歌词/封面/歌单，播放中不再发 HTTP ---- */
 /* 预取用的 HTTPS GET：成功返回 PSRAM 中 NUL 结尾的正文，调用方用
@@ -185,8 +229,11 @@ musicol_track_t *musicol_track_load(const char *song_id, unsigned cover_px);
 void musicol_track_free(musicol_track_t *track);
 /* 下载 url（网易云 picUrl）的缩略图，硬件解码 + 4 级抖动后存成 L8 灰度。 */
 void musicol_cover_load(musicol_track_t *track, const char *url);
-/* 歌单只预取（当前不开放切歌），每个会话取一次。 */
-void musicol_playlist_prefetch(void);
+/* 取前 MUSICOL_PLAYLIST_MAX 首并解析到 PSRAM；成功后的指针在本次会话内
+ * 稳定复用，失败返回 NULL 并允许重试。只在服务线程调用（含 HTTP 请求）。 */
+const musicol_playlist_t *musicol_playlist_load(void);
+/* 加载状态，供列表页显示“加载中/失败重试”；UI 线程只读。 */
+int musicol_playlist_status(void);
 /* 解码回调每秒上报已播秒数；只有歌词行变化时才发布快照。 */
 void musicol_position_update(uint32_t seconds);
 

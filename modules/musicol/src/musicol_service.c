@@ -15,6 +15,16 @@ static volatile bool s_busy;
 static volatile bool s_play_end;
 /* 暂停标志同样由 UI 线程置位：取流循环在 HTTP 回调里自旋等待它变回 false。 */
 static volatile bool s_pause;
+/* 切歌不排队：UI 只写目标下标/步数并置 s_switch 取消当前流，服务在
+ * play_track() 返回后统一处理，连续点击只保留最后一次。 */
+static volatile bool s_switch;
+/* 自然播完后指向下一首；置位时不发布 IDLE，由服务循环直接续播。 */
+static volatile bool s_advance;
+static volatile int s_pending_index = -1;
+static volatile int s_pending_delta;
+/* 当前歌单下标与已加载到 s_working.track 的下标。 */
+static int s_index = -1;
+static int s_loaded_index = -1;
 
 static rt_tick_t s_clock_start;
 static musicol_snapshot_t s_published = { .revision = 1u };
@@ -92,7 +102,8 @@ void musicol_play_end_set(void)
 
 bool musicol_cancelled(void)
 {
-    return s_stop || (s_service && epd_service_cancelled(s_service));
+    /* 切歌与停止都要求当前取流尽快在块边界退出。 */
+    return s_stop || s_switch || (s_service && epd_service_cancelled(s_service));
 }
 
 bool musicol_paused(void)
@@ -100,16 +111,45 @@ bool musicol_paused(void)
     return s_pause;
 }
 
-/* R4：播放前一次性取曲目/歌词/封面/歌单，播放过程中不再发 HTTP。
- * 曲目固定，成功后就复用；每次起播只把进度与歌词行归零。 */
+static int playlist_count(void)
+{
+    const musicol_playlist_t *playlist = s_working.playlist;
+    return playlist ? playlist->count : 0;
+}
+
+static const char *current_song_id(void)
+{
+    const musicol_playlist_t *playlist = s_working.playlist;
+    if (playlist && s_working.song_index >= 0 && s_working.song_index < playlist->count)
+        return playlist->songs[s_working.song_index].id;
+    return MUSICOL_SONG_ID;
+}
+
+/* R6：起播前按当前下标取曲目/歌词/封面；歌单加载失败时退回固定测试曲，
+ * 保证不联网也能验证播放链路。切歌只重取当前曲的元数据，歌单本身复用。 */
 static void prefetch_metadata(void)
 {
-    if (!s_working.track)
+    const musicol_playlist_t *playlist = musicol_playlist_load();
+    int index = 0;
+    if (playlist && playlist->count > 0)
     {
-        musicol_playlist_prefetch();
-        s_working.track =
-            musicol_track_load(MUSICOL_SONG_ID, epd_ui_px(MUSICOL_COVER_DESIGN_PX));
+        if (s_index < 0 || s_index >= playlist->count) s_index = 0;
+        index = s_index;
     }
+    else
+    {
+        s_index = 0;
+    }
+
+    if (!s_working.track || s_loaded_index != index || s_working.playlist != playlist)
+    {
+        s_working.track = musicol_track_load(
+            playlist && playlist->count > 0 ? playlist->songs[index].id : MUSICOL_SONG_ID,
+            epd_ui_px(MUSICOL_COVER_DESIGN_PX));
+        s_loaded_index = index;
+    }
+    s_working.playlist = playlist;
+    s_working.song_index = index;
     s_working.position_s = 0;
     s_working.lyric_line = -1;
     publish_now();
@@ -142,14 +182,56 @@ void musicol_position_update(uint32_t seconds)
     if (changed && s_service) epd_service_ui_request(s_service, 0);
 }
 
+/* 切歌请求：不排队，只更新目标并取消当前流。STOP 会清掉未处理的切歌。 */
+static bool request_switch(int index, int delta)
+{
+    if (!s_commands || !s_service) return false;
+    rt_base_t level = rt_hw_interrupt_disable();
+    if (index >= 0)
+    {
+        s_pending_index = index;
+        s_pending_delta = 0;
+    }
+    else
+    {
+        s_pending_delta += delta;
+    }
+    s_switch = true;
+    s_stop = true;
+    s_pause = false;
+    rt_hw_interrupt_enable(level);
+    epd_service_wake(s_service);
+    return true;
+}
+
+bool musicol_command_play_index(int index)
+{
+    return request_switch(index < 0 ? 0 : index, 0);
+}
+
+bool musicol_command_prev(void)
+{
+    return request_switch(-1, -1);
+}
+
+bool musicol_command_next(void)
+{
+    return request_switch(-1, 1);
+}
+
 bool musicol_command(int command)
 {
     if (command == MUSICOL_CMD_STOP)
     {
         /* Not queued: the streaming loop polls this flag, and queueing it
          * would only replay a stale stop after the next play. */
+        rt_base_t level = rt_hw_interrupt_disable();
         s_pause = false;
         s_stop = true;
+        s_switch = false;
+        s_pending_index = -1;
+        s_pending_delta = 0;
+        rt_hw_interrupt_enable(level);
         if (s_service) epd_service_wake(s_service);
         return true;
     }
@@ -168,22 +250,41 @@ bool musicol_command(int command)
         return true;
     }
 
-    musicol_snapshot_t snapshot;
-    musicol_snapshot_get(&snapshot);
-    if (snapshot.state == MUSICOL_CONNECTING || snapshot.state == MUSICOL_PLAYING) return true;
+    if (command == MUSICOL_CMD_PLAY)
+    {
+        musicol_snapshot_t snapshot;
+        musicol_snapshot_get(&snapshot);
+        if (snapshot.state == MUSICOL_CONNECTING || snapshot.state == MUSICOL_PLAYING) return true;
+    }
     if (!s_commands || !s_service)
     {
         publish(MUSICOL_ERROR, MUSICOL_ERR_MEMORY);
         return false;
     }
-    /* STOP 不入队，只置位 s_stop；这里必须先清掉上一轮的取消标志，否则服务
-     * 取到这条 PLAY 时会把它当成已经被停止。 */
-    s_stop = false;
-    s_pause = false;
+    /* STOP 不入队，只置位 s_stop；PLAY 入队前必须先清掉上一轮的取消标志，
+     * 否则服务取到这条 PLAY 时会把它当成已经被停止。未处理的切歌也一并丢弃。 */
+    rt_base_t level = rt_hw_interrupt_disable();
+    if (command == MUSICOL_CMD_PLAY)
+    {
+        s_stop = false;
+        s_pause = false;
+        s_switch = false;
+        s_pending_index = -1;
+        s_pending_delta = 0;
+    }
+    else if (command == MUSICOL_CMD_LOAD_PLAYLIST && !s_busy)
+    {
+        /* 列表页重试只清停止位：不能顺带恢复暂停，也不能丢掉待处理的切歌。 */
+        s_stop = false;
+    }
+    rt_hw_interrupt_enable(level);
     if (rt_mq_send(s_commands, &command, sizeof(command)) != RT_EOK) return false;
-    /* Give the page immediate feedback; the service republishes CONNECTING
-     * when it picks the command up. */
-    publish(MUSICOL_CONNECTING, MUSICOL_ERR_NONE);
+    if (command == MUSICOL_CMD_PLAY)
+    {
+        /* Give the page immediate feedback; the service republishes CONNECTING
+         * when it picks the command up. */
+        publish(MUSICOL_CONNECTING, MUSICOL_ERR_NONE);
+    }
     epd_service_wake(s_service);
     return true;
 }
@@ -205,6 +306,31 @@ static int failure_error(const epd_http_stream_response_t *response)
     if (response->detail == -RT_ENOMEM) return MUSICOL_ERR_MEMORY;
     if (response->status != 0) return MUSICOL_ERR_HTTP;
     return MUSICOL_ERR_NETWORK;
+}
+
+/* 服务线程取一次切歌目标并清掉取消位；歌单为空/未加载时返回 -1。 */
+static int take_pending_switch(void)
+{
+    int target = -1;
+    rt_base_t level = rt_hw_interrupt_disable();
+    if (s_switch)
+    {
+        const musicol_playlist_t *playlist = s_working.playlist;
+        int count = playlist ? playlist->count : 0;
+        if (count > 0)
+        {
+            int base = s_index >= 0 ? s_index : 0;
+            target = s_pending_index >= 0 ? s_pending_index : base + s_pending_delta;
+            target %= count;
+            if (target < 0) target += count;
+        }
+        s_switch = false;
+        s_stop = false;
+        s_pending_index = -1;
+        s_pending_delta = 0;
+    }
+    rt_hw_interrupt_enable(level);
+    return target;
 }
 
 static void play_track(void)
@@ -266,7 +392,9 @@ static void play_track(void)
         musicol_url_t source, cdn = {0};
         bool cdn_valid = false, head_ok = false;
 
-        url_set(&source, MUSICOL_PRIMARY_HOST, MUSICOL_PRIMARY_PATH, MUSICOL_PLAIN_PORT);
+        char path[MUSICOL_PATH_MAX];
+        rt_snprintf(path, sizeof(path), MUSICOL_OUTER_PATH_FMT, current_song_id());
+        url_set(&source, MUSICOL_PRIMARY_HOST, path, MUSICOL_PLAIN_PORT);
 
         /* 起播顺序固定为：302 解析 → 首段（长度 + ring 开头数据）→ 开解码器
          * → Range 续传到曲尾。解码器只能在 HTTP 回调之外启动，而 open 又要读
@@ -400,10 +528,21 @@ static void play_track(void)
     }
 
     int error = current_error();
+    /* 自然播完且歌单不止一首时直接续播：不发布 IDLE，避免播放页闪回空闲态。
+     * 出错、被停止或正在切歌都不自动续播，防止失败连跳。 */
+    bool advance = error == MUSICOL_ERR_NONE && s_play_end && !musicol_cancelled() &&
+                   playlist_count() > 1;
     s_busy = false;
-    publish(error ? MUSICOL_ERROR : MUSICOL_IDLE, error);
-    rt_kprintf("[musicol] play done state=%d error=%d ms=%lu\n",
-               error ? MUSICOL_ERROR : MUSICOL_IDLE, error, musicol_ms());
+    if (advance)
+    {
+        s_advance = true;
+    }
+    else if (!s_switch)
+    {
+        publish(error ? MUSICOL_ERROR : MUSICOL_IDLE, error);
+    }
+    rt_kprintf("[musicol] play done state=%d error=%d index=%d advance=%d ms=%lu\n",
+               error ? MUSICOL_ERROR : MUSICOL_IDLE, error, s_index, advance, musicol_ms());
 }
 
 static void run(epd_service_t *service)
@@ -413,6 +552,10 @@ static void run(epd_service_t *service)
     s_busy = false;
     s_play_end = false;
     s_pause = false;
+    s_switch = false;
+    s_advance = false;
+    s_pending_index = -1;
+    s_pending_delta = 0;
     s_clock_start = rt_tick_get();
     publish(MUSICOL_IDLE, MUSICOL_ERR_NONE);
 
@@ -423,6 +566,35 @@ static void run(epd_service_t *service)
 
     while (!epd_service_cancelled(service))
     {
+        if (!s_busy && s_switch)
+        {
+            int target = take_pending_switch();
+            if (target >= 0)
+            {
+                s_index = target;
+                play_track();
+            }
+            else
+            {
+                publish(MUSICOL_IDLE, MUSICOL_ERR_NONE);
+            }
+            continue;
+        }
+        if (!s_busy && s_advance)
+        {
+            s_advance = false;
+            int count = playlist_count();
+            if (s_stop || count <= 1)
+            {
+                publish(MUSICOL_IDLE, MUSICOL_ERR_NONE);
+            }
+            else
+            {
+                s_index = (s_index + 1) % count;
+                play_track();
+            }
+            continue;
+        }
         int command;
         if (s_commands && rt_mq_recv(s_commands, &command, sizeof(command), 0) == RT_EOK)
         {
@@ -432,6 +604,22 @@ static void run(epd_service_t *service)
                  * 否则服务会在页面退出后照样开始取流。 */
                 if (s_stop) publish(MUSICOL_IDLE, MUSICOL_ERR_NONE);
                 else play_track();
+            }
+            else if (command == MUSICOL_CMD_LOAD_PLAYLIST && !s_busy)
+            {
+                /* 列表页在未播放时也能先取歌单；解析结果写进快照，UI 才能显示
+                 * 列表（播放时的 prefetch_metadata 也会复用同一份指针）。 */
+                if (!s_stop)
+                {
+                    const musicol_playlist_t *playlist = musicol_playlist_load();
+                    if (playlist && playlist->count > 0)
+                    {
+                        if (s_index < 0 || s_index >= playlist->count) s_index = 0;
+                        s_working.playlist = playlist;
+                        s_working.song_index = s_index;
+                    }
+                    publish_now();
+                }
             }
             continue;
         }

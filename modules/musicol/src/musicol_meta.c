@@ -9,7 +9,8 @@
 #include "epd_memory.h"
 
 static bool s_json_hooks;
-static bool s_playlist_loaded;
+static musicol_playlist_t *s_playlist;
+static volatile int s_playlist_status = MUSICOL_PLAYLIST_IDLE;
 
 /* cJSON 通过编译期宏把默认 malloc 指向下面两个函数；真正的解析分配由
  * json_hooks() 换成 PSRAM，避免几 KB 的节点挤占 SRAM 堆。 */
@@ -48,6 +49,8 @@ char *musicol_https_get(const char *host, const char *path, int body_limit, long
     const epd_http_header_t headers[] = {
         {"Accept", "*/*"},
         {"User-Agent", "Mozilla/5.0"},
+        /* 歌单 detail 明文约 80 KB，压缩后约 11.5 KB；HTTP 核心负责解压。 */
+        {"Accept-Encoding", "gzip"},
     };
     const epd_http_request_t request = {
         .host = host,
@@ -320,29 +323,101 @@ void musicol_track_free(musicol_track_t *track)
     if (track && track->block) epd_app_free(track->block);
 }
 
-void musicol_playlist_prefetch(void)
+/* JSON 里的 id 是 number；不走浮点格式化，手工转十进制。歌曲 id 均小于 2^32，
+ * 这里用 uint32 转换，避免 64 位软浮点符号（__aeabi_d2ulz）在应用包里不可用。 */
+static void id_format(char *dst, size_t capacity, double value)
 {
-    if (s_playlist_loaded) return;
-    char path[96];
-    rt_snprintf(path, sizeof(path), "/api/v6/playlist/detail?id=%u&n=%u&s=0",
-                (unsigned)MUSICOL_PLAYLIST_ID, (unsigned)MUSICOL_PLAYLIST_PREFETCH);
-    long size = 0;
-    char *body = musicol_https_get("music.163.com", path, 131072, &size);
-    if (!body) return;
-    json_hooks();
-    cJSON *root = cJSON_ParseWithOpts(body, NULL, 1);
-    if (root)
+    char digits[MUSICOL_SONG_ID_MAX];
+    size_t count = 0;
+    if (!(value > 0) || capacity < 2)
     {
-        const cJSON *playlist = object_item(root, "playlist");
-        const cJSON *total = object_item(playlist, "trackCount");
-        const cJSON *tracks = object_item(playlist, "tracks");
-        rt_kprintf("[musicol] playlist \"%s\" total=%d prefetched=%d first=\"%s\" ms=%lu\n",
-                   string_item(playlist, "name") ? string_item(playlist, "name") : "-",
-                   cJSON_IsNumber(total) ? (int)total->valuedouble : 0,
-                   cJSON_GetArraySize(tracks),
-                   string_item(cJSON_GetArrayItem(tracks, 0), "name") ?: "-", musicol_ms());
-        cJSON_Delete(root);
-        s_playlist_loaded = true;
+        dst[0] = '\0';
+        return;
     }
-    epd_app_free(body);
+    uint32_t id = (uint32_t)value;
+    while (id && count < sizeof(digits))
+    {
+        digits[count++] = (char)('0' + (int)(id % 10u));
+        id /= 10u;
+    }
+    if (count >= capacity) count = capacity - 1;
+    for (size_t i = 0; i < count; ++i) dst[i] = digits[count - 1 - i];
+    dst[count] = '\0';
+}
+
+/* tracks 只保留 id / 歌名 / 第一歌手；trackIds（完整 200 个 id）与封面、
+ * 歌词等大字段一律不解析。 */
+static void parse_playlist(musicol_playlist_t *playlist, const cJSON *root)
+{
+    const cJSON *node = object_item(root, "playlist");
+    copy_text(playlist->name, sizeof(playlist->name), string_item(node, "name"));
+    const cJSON *tracks = object_item(node, "tracks");
+    int count = cJSON_GetArraySize(tracks);
+    if (count > MUSICOL_PLAYLIST_MAX) count = MUSICOL_PLAYLIST_MAX;
+    for (int i = 0; i < count; ++i)
+    {
+        const cJSON *track = cJSON_GetArrayItem(tracks, i);
+        if (!cJSON_IsObject(track)) continue;
+        musicol_song_t *song = &playlist->songs[playlist->count];
+        const cJSON *id = object_item(track, "id");
+        if (cJSON_IsNumber(id)) id_format(song->id, sizeof(song->id), id->valuedouble);
+        else if (cJSON_IsString(id)) copy_text(song->id, sizeof(song->id), id->valuestring);
+        if (!song->id[0]) continue;
+        copy_text(song->title, sizeof(song->title), string_item(track, "name"));
+        copy_text(song->artist, sizeof(song->artist),
+                  string_item(cJSON_GetArrayItem(object_item(track, "ar"), 0), "name"));
+        playlist->count++;
+    }
+}
+
+int musicol_playlist_status(void)
+{
+    return s_playlist_status;
+}
+
+const musicol_playlist_t *musicol_playlist_load(void)
+{
+    if (s_playlist) return s_playlist;
+    /* 加载只发生在服务线程；这里的重入保护只防同线程误调。 */
+    if (s_playlist_status == MUSICOL_PLAYLIST_LOADING) return NULL;
+    s_playlist_status = MUSICOL_PLAYLIST_LOADING;
+
+    char path[96];
+    rt_snprintf(path, sizeof(path), "/api/v6/playlist/detail?id=%u&n=%d&s=0",
+                (unsigned)MUSICOL_PLAYLIST_ID, MUSICOL_PLAYLIST_MAX);
+    char *body = musicol_https_get("music.163.com", path, 131072, NULL);
+    musicol_playlist_t *playlist = NULL;
+    if (body)
+    {
+        json_hooks();
+        cJSON *root = cJSON_ParseWithOpts(body, NULL, 1);
+        if (root)
+        {
+            playlist = epd_app_alloc(sizeof(*playlist), EPD_APP_PSRAM);
+            if (playlist)
+            {
+                memset(playlist, 0, sizeof(*playlist));
+                parse_playlist(playlist, root);
+                if (playlist->count <= 0)
+                {
+                    epd_app_free(playlist);
+                    playlist = NULL;
+                }
+            }
+            cJSON_Delete(root);
+        }
+        epd_app_free(body);
+    }
+    if (!playlist)
+    {
+        s_playlist_status = MUSICOL_PLAYLIST_FAILED;
+        rt_kprintf("[musicol] playlist load failed ms=%lu\n", musicol_ms());
+        return NULL;
+    }
+    s_playlist = playlist;
+    s_playlist_status = MUSICOL_PLAYLIST_READY;
+    rt_kprintf("[musicol] playlist \"%s\" songs=%d first=\"%s\" ms=%lu\n",
+               playlist->name[0] ? playlist->name : "-", playlist->count,
+               playlist->songs[0].title, musicol_ms());
+    return playlist;
 }

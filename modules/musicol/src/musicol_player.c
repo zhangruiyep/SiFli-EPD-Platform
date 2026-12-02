@@ -25,8 +25,11 @@ bool start_playback(musicol_stream_t *stream)
         musicol_abort();
         return false;
     }
+    /* open 内部的 ID3/首帧探测只 peek 不消费，解码线程仍从 ring 起点开始。 */
+    mp3_ring_buffer_probe_begin();
     stream->ctrl = mp3ctrl_open_ringbuffer(AUDIO_TYPE_LOCAL_MUSIC, NULL,
                                            stream->content_length, decoder_event, NULL);
+    mp3_ring_buffer_probe_end();
     rt_kprintf("[musicol] playback open h=%p len=%u buffered=%u owner=%lu ms=%lu\n",
                (void *)stream->ctrl, (unsigned)stream->content_length,
                (unsigned)mp3_ring_buffer_data_len(),

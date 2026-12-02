@@ -32,6 +32,8 @@ RTM_EXPORT(mp3_ring_buffer_put);
 RTM_EXPORT(mp3_ring_buffer_data_len);
 RTM_EXPORT(mp3_ring_buffer_space_len);
 RTM_EXPORT(mp3_ring_buffer_set_eof);
+RTM_EXPORT(mp3_ring_buffer_probe_begin);
+RTM_EXPORT(mp3_ring_buffer_probe_end);
 #endif
 #endif
 

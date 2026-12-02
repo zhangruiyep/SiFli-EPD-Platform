@@ -13,7 +13,7 @@
 - 只支持带 `Content-Length` 的音频：起播前必须以长度初始化解码器。
 - 断流后按 `Range: bytes=<received>-` 续传，不从头重播。
 - 起播前一次性预取歌曲详情、LRC 歌词、封面与歌单；播放中不再发 HTTP。
-- 非目标：歌单切换/搜索/账号、音量、本地文件、多曲切换、TLS 优先。
+- 非目标：歌单搜索/账号、音量、本地文件、TLS 优先。
 
 ## 2. 页面与交互
 
@@ -30,7 +30,9 @@
 | 播放 | 空闲时 `musicol_command(MUSICOL_CMD_PLAY)` 入队，立即发布 `CONNECTING`；服务已在连接/播放中则忽略；主按钮图标随状态在播放/暂停间切换 |
 | 暂停/继续 | 播放中点击置 `s_pause` 并由服务在块边界断连；暂停后再点清标志并按 `Range` 续传 |
 | 停止 | `musicol_command(MUSICOL_CMD_STOP)`：不入队，置取消位 `s_stop`，进行中的取流尽快结束 |
-| 占位按钮 | 播放列表、上一曲、下一曲去掉 `CLICKABLE`，无事件；歌单只预取不开放切歌。进度槽仍只画灰底（动态模块不能引用未导出的 `lv_bar_*`），但时间与歌词已随播放推进 |
+| 播放列表 | 打开歌单子页（热歌榜前 20 首）；播放页保留原快照，返回后按当前曲目刷新 |
+| 上一曲/下一曲 | 按当前下标 ±1 切歌，首尾循环；切歌失败保持当前曲目并报错，不自动连跳 |
+| 歌单列表子页 | 每页最多 10 行（按内容高度自适应），当前曲加粗并带播放图标；行点击选中播放并返回；底部「上一页/下一页」；加载中/加载失败（点击重试）/空列表各有提示 |
 | 离开页面 | `ONSTOP` 时同样发停止并注销监听 |
 
 图标为 musicol 私有图集：`assets/controls/*.svg`（MingCute 3.0.2）+ `assets/generate_controls.cjs` 生成 `src/musicol_icons.c/.h`，按 `epd_ui_scale_percent()` 的 90/95/100/110/120 五档预生成 I4 位图，由 `musicol_icon(id, scale)` 取用；不复用 music 模块的私有符号，也不改平台图标清单。
@@ -52,6 +54,7 @@
 | `musicol_player.c` | 解码器：结束回调、`mp3ctrl_open_ringbuffer` + `mp3ctrl_play` |
 | `musicol_util.c` | 时钟、URL 解析、大小写不敏感比较、重定向解析 |
 | `musicol_ui.c` | 页面、布局、本地化、状态刷新、按钮事件 |
+| `musicol_list.c` | 歌单列表子页：分页、当前曲标记、选曲、加载/重试提示 |
 
 线程：
 
@@ -71,8 +74,8 @@
 
 ## 4. 状态快照
 
-- `musicol_snapshot_t { revision, state, error, position_s, lyric_line, track }`，服务线程写、UI 线程读，`musicol_snapshot_get()` 在关中断区内整块复制。
-- `publish()` 在 state/error 或歌词行变化时 `revision + 1` 并 `epd_service_ui_request()`；解码回调每秒上报已播秒数，行号不变不发布，因此不会每秒刷新。
+- `musicol_snapshot_t { revision, state, error, position_s, lyric_line, track, playlist, song_index }`，服务线程写、UI 线程读，`musicol_snapshot_get()` 在关中断区内整块复制。歌单加载成功后指针常驻（PSRAM），列表页与播放页共享同一份只读数据。
+- `publish()` 在 state/error 或歌词行变化时 `revision + 1` 并 `epd_service_ui_request()`；曲目/歌单切换（`playlist/song_index`）与歌单就绪用 `publish_now()` 强制发布。解码回调每秒上报已播秒数，行号不变不发布，因此不会每秒刷新。
 - UI 侧 `shown_revision` 相同则跳过刷新；曲目指针变化才重设封面/曲目信息，歌词只在该行变化时重写五行文本。
 
 ## 5. 不变量与关键参数
@@ -143,10 +146,11 @@ scons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards 
 
 ## 9. 已知限制与后续
 
-- 起播欠载（R3 已处理）：首段由 8 KiB 提到 24 KiB，`17-52-06` 中 `playback open buffered=18646`、两次续传 `underruns=0`。
+- 起播欠载（R3 已处理）：首段由 8 KiB 提到 24 KiB，`11-27-15` 中 `playback open buffered=24576`、`playback start buffered=18656`、34 s 连续播放 `underruns=0`。
 - 暂停（R3 已实现）：暂停即在块边界断连，长时间暂停不会占着连接；恢复按 `received` 续传，实测位置一致。HTTP 引擎没有挂起 socket 的能力，这是唯一可行做法。
 - 错误码分层：`-RT_ENOMEM` → `MEMORY`，非零 `status` → `HTTP`，其余 → `NETWORK`；实现已就位，真机尚未触发失败场景。
 - `STREAM_WORK_SRAM` 不能为 0：lwip `netconn_gethostbyname()` 在流式作用域内 `rt_malloc`，额度 0 会直接 `ERR_MEM`。
-- 首段 24 KiB 与 ID3：解码器 open 会消耗 ID3 标签（实测 24576 → 18646）。若某曲 ID3（含封面）超过 24 KiB，open 仍可能在 ring 上阻塞，届时需先探测 ID3 长度再定首段。
+- 首段 24 KiB 与 ID3：已解决。`mp3_ring_buffer` 提供探测会话与只读 `peek`，`mp3ctrl_open_ringbuffer` 期间的 ID3/首帧探测不再消费 ring，解码线程从 ring 起点连续读并由 `find_sync` 跳过 ID3；ID3 大小不再影响起播，`open` 后 `buffered` 保持 24576。
 - R4 已完成：起播前预取详情/歌词/封面/歌单，封面走七牛 JPEG 缩略图 + 硬件解码，歌词 5 行滚动；播放中零 HTTP。
+- R6 已实现（待完整验收）：热歌榜前 20 首（`n=20&s=0` 服务端限额 + gzip）、歌单列表子页选曲、上一首/下一首（首尾循环）、自然结束自动下一首、按曲目动态生成播放 URL；歌单加载失败回退固定曲 `33894312`。起播链路已真机验证（`buffered=24576`、`underruns=0`、无断言），列表/切歌交互待验收。
 - R5：连续播放 60 s 验收，见 `musicol-development-plan.md`。

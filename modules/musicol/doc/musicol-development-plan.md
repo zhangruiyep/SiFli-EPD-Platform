@@ -7,11 +7,12 @@
 
 ### 0.1 仓库
 
-- 工作分支 `dev`，已与 `origin/dev` 同步（最新 `6101b35 feat(musicol): prefetch metadata, cover and lyrics`）。
+- 工作分支 `dev`，已与 `origin/dev` 同步（最新 `997dddb feat(musicol): 歌单前 20 首播放并修复起播死机`）。
 - 已推送的关键提交：
   - `bb5a8ae` 平台支撑：`epd_http*` 明文流式、`src/platform/mp3_ringbuffer.{c,h}`、`epd_audio.c` 导出、`proj.conf`、`ui_settings.c`（休眠默认 5 分钟）
   - `58f260a` `modules/musicol/` 应用 + `doc/musicol-spec.md`
   - `6101b35` R4：预取详情/歌词/封面/歌单、5 行歌词、相对布局
+  - `997dddb` R6：歌单前 20 首播放、列表/切歌；ring 只读 peek 修复起播死机
 - 子模块 `SiFli-SDK` 干净（构建会自动改 `mbedtls_228/ports/src/tls_certificate.c`，提交前已还原）。
 - 构建：先 dot-source `%LOCALAPPDATA%\Temp\sifli-sdk-export\sdk-env-*.ps1`，再
   `python -m SCons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=E:/work/Github/SiFli-EPD-Platform/boards PREINSTALL=musicol STORAGE_IMAGE=1 -j8`。
@@ -19,10 +20,10 @@
 
 ### 0.2 当前任务
 
-P1、R2、R3、R4 均已完成并真机验证，下一步是 R5（连续播放 60 s 验收）。
+P1、R2、R3、R4 均已完成并真机验证；R6（歌单前 20 首播放）代码已实现并编译通过，起播链路已真机验证（见 0.5），其余交互项待验收；R5（连续播放 60 s 验收）仍待上机。
 
 - R4（歌词/封面/歌单）：起播前一次性预取——
-  热歌榜 `3778678`（只预取不开放切歌）、歌曲 `33894312` 详情与 LRC 歌词、封面。
+  热歌榜 `3778678`（R4 阶段只预取；R6 开放前 20 首选曲）、歌曲 `33894312` 详情与 LRC 歌词、封面。
   封面按 UI 实际显示像素 220 请求七牛 `imageView&thumbnail=220x220&type=jpg`（约 8 KB JPEG；
   网易云 `?param=WxH` 会回 75 KB PNG，硬件 JPEGD 解不了），硬件解码后用 EPIC 抖动成 4 级灰并展开为 L8。
   播放页歌词改为 5 行滚动，当前句固定第 3 行、黑色加粗，上下灰色；解码回调每秒上报已播秒数，
@@ -50,11 +51,22 @@ P1、R2、R3、R4 均已完成并真机验证，下一步是 R5（连续播放 6
 
 教训：照抄平台示例的监听行却漏了 `localize()` 的 revision 早退；LVGL v9 的 `lv_obj_set_style_*` 不做值比较，重复调样式必然多刷一帧。
 
-### 0.4 下一步
+### 0.4 起播死机根因（已确认并修复，`11-27-15` 真机验证）
+
+- 现象：点播放后 `Assertion failed at function:rt_ringbuffer32_init, line number:42 ,(size > 0)`，随后 `fatal error on thread: mp3`。
+- 链路：`mp3ctrl_open_real` 的 ID3 探测（读 10 B）+ `get_frame_info`（`CACHE_BUF_SIZE = 3*MAINBUF_SIZE+100 = 5920 B`）共从 ring 消费 5930 B；`buf_seek` 只改 `fd`，对 ring 无效，于是解码线程从该偏移继续读，撞到假同步头 `ffeda2f6`，被 `UnpackFrameHeader` 当作 MPEG1 Layer II → `layer != 3` 把 `samprate` 清 0 → `audio_client_init` 的 `tx_ring_size` 计算得 +inf → 分配溢出后 `rt_ringbuffer32_init(-1)` 断言。
+- 修复：`src/platform/mp3_ringbuffer.{c,h}` 增加探测会话 `mp3_ring_buffer_probe_begin/end` 与只读原语 `mp3_ring_buffer_peek(offset, dst, len)`；会话期间 `mp3_ring_buffer_get()` 只 peek 不消费，`mp3ctrl_open_ringbuffer` 返回后关闭，解码线程仍从 ring 起点开始，由 `find_sync` 跳过 ID3。`musicol_stream.c` 里临时双写前 5930 B 的方案已删除。
+- 验证：`playback open ... buffered=24576`（修复前 18646）；`playback start ... buffered=18656`（差额 5920 为解码线程起播自身读取，字节流连续）；34 s 连续播放 `underruns=0`、无 `no more data`、无断言；之后空闲至日志结束（9 分钟）进程存活。
+- 分层归属：peek 原语属 ringbuffer 能力，探测语义属 MP3 适配层，代码整体归 `mp3_ringbuffer`（本功能新增文件，非平台代码）。
+
+### 0.5 下一步
 
 1. R5：N0 验收，连续播放 60 s 无卡顿、无 `no more data`。
    判据：`underruns=0`、`http done ok=1`、`play done state=0 error=0`；播放中不出现新增 `[musicol] get/cover/playlist`。
-2. R4 收尾已做：plan/spec 同步、代码提交并推送 `origin/dev`。
+2. R6：歌单播放（前 20 首）——列表页、选曲、上一首/下一首、自然结束自动下一首；代码已实现并编译通过。
+   起播链路已于 `11-27-15` 真机验证（`playback open buffered=24576`、34 s 连续播放 `underruns=0`、无断言）；
+   列表/选曲/上下曲/首尾循环/自动续播/STOP 切歌待验收，验收项见第 8 节。
+3. R4 收尾已做：plan/spec 同步、代码提交并推送 `origin/dev`。
 
 ## 1. 阶段进度
 
@@ -67,12 +79,13 @@ P1、R2、R3、R4 均已完成并真机验证，下一步是 R5（连续播放 6
 | UI | 播放页重排 + 私有图标集 + 占位控件 | ✅ 已完成（`13-44-01` 验证） |
 | R4 | 播放前预取歌词/封面/歌单，播放中零 HTTP | ✅ 已完成（真机验证：封面/五行歌词/占位） |
 | R5 | N0 验收：连续播放 60 s 无卡顿、无 `no more data` | ⏳ 未开始 |
+| R6 | 歌单前 20 首：列表页、选曲、上一首/下一首、自动续播 | 🟡 待验收（起播链路已真机验证；列表/切歌交互待测） |
 
 R2 已完成：删除 musicol 自己的冗余 DNS 解析；去掉 warm-up 请求；CDN URL 整曲复用且失效时回退重走 302；
 起播改为「302 → 首段 `Range: bytes=0-24575`（拿总长 + 填 ring 开头）→ 开解码器 → `Range: bytes=24576-` 续传」，
 不再靠「半环预缓冲后主动 COMPLETE」触发起播。`STREAM_WORK_SRAM=0` 经真机证明会打断 DNS，已回滚。
 R3 把首段从 8 KiB 提到 24 KiB，并实现暂停即断连 + Range 续传与错误码分层。
-R4 在起播前一次性取歌曲详情、LRC 歌词、封面与歌单：曲目固定 `33894312`，歌单预取热歌榜 `3778678`（只预取不开放切歌）。
+R4 在起播前一次性取歌曲详情、LRC 歌词、封面与歌单：曲目固定 `33894312`，歌单预取热歌榜 `3778678`（只预取不开放切歌；R6 改为前 20 首选曲）。
 封面按 UI 实际显示像素（220）要七牛 `imageView&thumbnail=220x220&type=jpg` 缩略图——网易云 `?param=WxH`
 会按原图格式返回（PNG 原图仍回 PNG），硬件 JPEGD 解不了；`type=jpg` 强制转码后约 8 KB。解码结果由 EPIC
 抖动成 4 级灰再展开为 L8，直接作为 LVGL 图像源。歌词 5 行滚动，当前句固定第 3 行、黑色加粗，上下灰色。
@@ -99,28 +112,30 @@ R4 在起播前一次性取歌曲详情、LRC 歌词、封面与歌单：曲目�
 | 播放形态 | 边下边播，不落整曲盘；ring 32 KiB，HIGH 20 KiB / LOW 10 KiB，首段 24 KiB |
 | 流式语义 | 仅在首段够量/ring 满或暂停时于块边界 COMPLETE 断连；断流与暂停都用 `Range: bytes=<已收>-` 续传（`MUSICOL_RESUMES=30`） |
 | 重试 | 新连接最多 3 次；退避 2/4/8/16 s；额度类失败单独错误码 |
-| 切歌 | 立即静音 → cancel 旧流 → 等 perform 返回 → close 解码器/清 ring → 新流 |
+| 切歌 | 立即静音 → cancel 旧流 → 等 perform 返回 → close 解码器/清 ring → 新流；R6 由列表选曲、上一首/下一首或自动续播触发 |
 | 暂停 | 在块边界立即 COMPLETE 断连（HTTP 引擎无法挂起 socket），恢复按 `received` 发 Range 续传 |
 | UI 刷新 | 按歌词句刷新，不逐字、不做 300 ms 轮询、不主动 `lv_refresh`；歌词区 5 行，只有行变化时重写 |
-| 预取 | 歌词/封面/歌单在播放前取完，播放中零 HTTP；曲目固定、歌单只预取不切歌 |
+| 预取 | 歌词/封面/歌单在播放前取完，播放中零 HTTP；歌单只取前 20 首元数据，封面/歌词只取当前曲 |
+| 歌单 | 固定热歌榜 `3778678`，`n=20&s=0` 由服务端只下发 20 条 `tracks`（`trackIds` 仍全量但忽略）；不做分页/搜索/账号/整曲缓存 |
 | 封面 | 按显示像素请求 `imageView&thumbnail=WxH&type=jpg`（强制 JPEG），硬件 JPEGD → EPIC 4 级抖动 → L8 |
 | 布局 | 控件位置/尺寸全部由 `epd_ui_content_area()` + `epd_ui_px/epd_ui_touch` 计算，不写死屏幕坐标 |
 | 额度 | HTTP 侧保持明文 64 KiB / TLS 256 KiB + 8 KiB SRAM（`STREAM_WORK_SRAM` 是 DNS 的唯一额度来源） |
-| 后续顺序 | P1、R2、R3、R4 已完成；下一步 R5 |
+| 后续顺序 | P1、R2、R3、R4 已完成；下一步 R5，其后的 R6（歌单前 20 首）已排入 |
 
 ## 4. 架构与模块
 
 | 文件 | 职责 |
 | --- | --- |
 | `musicol.c` | `EPD_APP_DEFINE`、`MODULE_INIT/CLEANUP`、`app_main` |
-| `musicol_service.c` | 服务、mq、状态机、快照、网络等待、播放主循环 |
+| `musicol_service.c` | 服务、mq、状态机、快照、网络等待、播放主循环、选曲/切歌/自动续播 |
 | `musicol_http.c` | `epd_http_perform` 封装：302 解析、歌单/歌词等小响应 |
 | `musicol_stream.c` | `epd_http_stream_perform` → ring；水位背压、Range 续传、起播判定 |
 | `musicol_player.c` | ring 生命周期与 `mp3ctrl_open_ringbuffer/play/close` |
 | `musicol_cache.c` / `musicol_ne.c` | 歌词/封面/歌单缓存与网易云协议解析（纯函数） |
-| `musicol_meta.c` | 歌曲详情/LRC 歌词/歌单预取与解析（cJSON 走 PSRAM 分配器） |
+| `musicol_meta.c` | 歌曲详情/LRC 歌词/歌单前 20 首预取与解析（cJSON 走 PSRAM 分配器） |
 | `musicol_cover.c` | 封面缩略图下载、硬件 JPEGD 解码、EPIC 抖动成 L8 |
-| `musicol_ui.c` | 只读快照、发命令、单步刷新 |
+| `musicol_ui.c` | 播放页：只读快照、发命令、单步刷新 |
+| `musicol_list.c` | 歌单列表子页：分页、当前曲标记、选曲命令（R6 新增） |
 
 worker：`app_service_start`，栈 24576（PSRAM），`MUSICOL_PRIO_NET=20`（app_service 只接受 ≥20，main=19 无法取更高），网络任务。
 
@@ -161,7 +176,7 @@ UI play → mq → worker
 | 项 | 说明 |
 | --- | --- |
 | `STREAM_WORK_SRAM` | 不能降到 0：DNS 在该作用域内 `rt_malloc(dns_api_msg)`，置 0 即 `dns-end v=-1` |
-| 首段 24 KiB 与 ID3 | `mp3ctrl_open_ringbuffer` 会消耗 ID3 标签；`17-52-06` 中 24576 → 剩余 18646，起播余量足够。若某曲 ID3（含封面）超过 24 KiB，open 仍可能在 ring 上阻塞，届时先探测 ID3 长度再定首段 |
+| 首段 24 KiB 与 ID3 | 已解决：open 的 ID3/首帧探测改为只读 peek（`mp3_ring_buffer_probe_begin/end`），不再消费 ring，`buffered` 保持 24576；ID3 大小不再影响起播，见 0.4 |
 | 暂停与 socket | HTTP 引擎没有挂起 socket 的能力：回调返回 CONTINUE 会继续 recv 把数据写进 ring，自旋等待又撞 idle-timeout。因此暂停只能在块边界 COMPLETE 断连，恢复按 `received` 续传；`received` 与 ring 写入进度一致，已验证位置不丢 |
 | 错误码分层 | `detail == -RT_ENOMEM` → MEMORY，`status != 0` → HTTP，否则 NETWORK；实现已就位，真机尚未触发失败场景 |
 | `cdn_url_stale` | `status==0` 且无字节时也会清 CDN 缓存，可能多一次 302，需复核 |
@@ -171,13 +186,67 @@ UI play → mq → worker
 | LVGL 内存 | `lv_draw_buf` / `tiny_ttf` 申请失败（14:40 日志），需单独排查 |
 | 调试设置 | `ui_settings.c` 休眠默认 5 分钟：用户确认保留，不改 |
 
-## 8. 节点与里程碑（简）
+## 8. R6 歌单播放（前 20 首，待验收）
+
+目标：把固定单曲播放扩成「热歌榜前 20 首 → 列表页选曲 → 上一首/下一首 → 自然结束自动下一首」，控制数据量与内存。参考 `E:\work\Github\mp3online`：`mp3_playlist.c` 取列表、`mp3_song.c` 补歌曲信息、`lv_demo_music_main.c` 的 `_lv_demo_music_album_next()` / `_lv_demo_music_play()` 切歌流程；网络层仍用 `epd_http*`，不引入 weapi 加密。
+
+### 8.1 数据与额度
+
+- 歌单固定 `3778678`，请求 `/api/v6/playlist/detail?id=3778678&n=20&s=0`；`n=20&s=0` 是服务端限额，实测返回 `playlist.tracks` 正好 20 条（不是拉全量再截断），不做分页、搜索、账号，不做“加载更多”。
+- 该响应仍带完整 `playlist.trackIds`（实测 200 个 id，明文约 80 KB）；只解析 `tracks`，忽略 `trackIds`。
+- JSON 请求加 `Accept-Encoding: gzip`（`epd_http` 已支持 gzip 解压），实测同一歌单请求从 80 KB 降到 11.5 KB；解压后约 80 KB，仍在 128 KiB `body_limit` 内。
+- 每条只保留 `id / name / 第一歌手名`；v6 的 `tracks` 已带这些字段，不需要像 mp3online 那样再发 `v3/song/detail` 批量补信息。丢弃 `picUrl`、歌词等大字段，封面/歌词仍由当前曲的 `musicol_track_load()` 取。
+- `id` 在 JSON 里是 number，可能超过 32 位（mp3online 的 `mp3_playlist_get_song_id()` 用 `%.0f` 格式化），必须转成十进制字符串保存，不能存 `int`。
+- 整份列表一块 PSRAM 分配（20 条约 5 KB），成功加载后在本次会话内复用；重试只发生在尚未加载时，已加载的指针不再替换，避免 UI 读到被释放的数组。
+- 播放地址改为按当前曲目拼 `/song/media/outer/url?id=<id>.mp3`，替换现在写死 `33894312` 的 `MUSICOL_PRIMARY_PATH`；固定曲 `33894312` 只保留为列表加载失败时的 R5 回归兜底。
+
+### 8.2 服务与状态
+
+- 新增命令 `MUSICOL_CMD_PLAY_INDEX`（带 0..19 下标）、`MUSICOL_CMD_PREV`、`MUSICOL_CMD_NEXT`；`MUSICOL_CMD_PLAY` 改为播放当前选中下标（默认 0）。
+- 快照增加：`songs` 指针、`song_count`、`song_revision`、`song_index`。列表只在加载完成时发布一次 revision；当前下标变化随现有 revision 一起发布。
+- 切歌沿用既定顺序：立即静音 → 置取消位让旧流在块边界退出 → 等 `epd_http_stream_perform` 返回 → `mp3ctrl_close` + `mp3_ring_buffer_reset` → 取新曲详情/歌词/封面 → 重新 302/首段/续传。切歌期间不发布 `IDLE`，避免 UI 闪回空闲。
+- 上一首/下一首在 `0..count-1` 内循环（`19→0`、`0→19`）；同一首再次点击从 0 开始重播。
+- 自然结束（`play done state=0`）后自动下一首；列表未加载或只有一首时不自动跳。
+- 切歌失败保持当前曲目并报错，不自动连跳（mp3online 的“连续 3 首失败停止”留待后续）。
+- 列表与当前下标只由服务线程写，UI 只读快照，不在 UI 线程发 HTTP。
+
+### 8.3 UI
+
+- 播放页：恢复“播放列表 / 上一曲 / 下一曲”三个按钮的点击；列表按钮用 `gui_app_create_page_for_app_ext("musicol", "list", ...)` 打开子页面；父页收到 `ONPAUSE` 不影响播放，子页返回用 `gui_app_goback()`。
+- 列表页：标题显示歌单名；每行“序号 + 歌名 / 歌手”，当前曲目加粗并前置播放图标；行数按 `epd_ui_content_area()` 高度计算（目标每页 10 行、共 2 页），底部“上一页/下一页”，不写死像素。
+- 点击某行下发 `PLAY_INDEX` 并返回播放页；翻页与返回只按需重绘，不订阅 `EPD_SERVICE_UI_DISPLAY`。
+- 列表页只随 `song_revision`、`song_index`、locale 变化重绘；加载失败显示错误与重试，播放页状态行同步显示。
+- 新增 i18n 键：播放列表、上一页、下一页、加载中、加载失败/重试、空列表。
+
+### 8.4 验收
+
+- 列表稳定显示 20 首；服务端返回的 `playlist.tracks` 只有 20 条（抓包/日志确认没有拉取全量 200 首）；成功加载后整个会话只有一次 `playlist/detail` 请求。
+- 点击任意行：封面/歌名/歌手/时长/歌词与所选曲一致；上一首/下一首在 20 首内循环。
+- 连续切歌 20 次：无 `no more data`、`underruns` 不增长、无未退役 HTTP 作用域、无 ring 泄漏；`epd_memory_owner_budget` 前后无持续增长。
+- 自然播放结束自动下一首，第 20 首后回到第 1 首。
+- 播放中不出现新增 `[musicol] get/cover/playlist`（歌单只在加载时取一次，详情/歌词/封面只在切歌时各取一次）。
+- 列表获取失败：列表页显示错误与重试，播放页可用固定测试曲完成 R5 回归；不崩溃、不误报成功。
+
+### 8.5 改动面
+
+| 文件 | 改动 |
+| --- | --- |
+| `musicol_internal.h` | 歌单条目/快照结构、命令枚举、列表 API |
+| `musicol_meta.c` | 歌单请求 `n=20&s=0` + gzip，解析 `playlist.tracks` 20 条到 PSRAM，发布列表快照 |
+| `musicol_service.c` | 处理选曲/上一首/下一首、动态拼歌单 URL、自然结束自动续播 |
+| `musicol_list.c` | 新增列表子页与分页/选中态 |
+| `musicol_ui.c` | 放开三个占位按钮，列表入口与返回后刷新 |
+| `i18n/strings.json` | 列表页与翻页文案 |
+| `musicol-spec.md` | 从非目标中移除“歌单切换/多曲切换”，补列表页描述（R6 开始时同步） |
+
+## 9. 节点与里程碑（简）
 
 - N0 通路：固定直链真机播放（当前阶段）。
+- R6 歌单播放：落在 N1（歌单页面/数据入口）与 N4–N6（切歌/续播）范围内，完成后回填各节点状态。
 - N1–N10：页面/歌词/歌单/音质/缓存/媒体互斥等确认项，进入对应里程碑前逐项确认。
 - M1 通路成立（N0、N1）→ M2 数据可用（N2、N3）→ M3 播放可用（N4–N6）→ M4 交互完整（N7、N8）→ M5 可交付（N9、N10）。
 
-## 9. 常用命令
+## 10. 常用命令
 
 编译（仓库根）：
 

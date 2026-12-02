@@ -18,6 +18,12 @@
     "musicol_no_memory": {"zh_cn": "内存不足", "en_us": "Out of memory"},
     "musicol_artist_unknown": {"zh_cn": "未知歌手", "en_us": "Unknown artist"},
     "musicol_album_unknown": {"zh_cn": "未知专辑", "en_us": "Unknown album"},
-    "musicol_no_lyrics": {"zh_cn": "暂无歌词", "en_us": "No lyrics"}
+    "musicol_no_lyrics": {"zh_cn": "暂无歌词", "en_us": "No lyrics"},
+    "musicol_playlist": {"zh_cn": "歌单", "en_us": "Playlist"},
+    "musicol_previous_page": {"zh_cn": "上一页", "en_us": "Previous"},
+    "musicol_next_page": {"zh_cn": "下一页", "en_us": "Next"},
+    "musicol_loading": {"zh_cn": "加载中…", "en_us": "Loading..."},
+    "musicol_load_failed": {"zh_cn": "加载失败，点击重试", "en_us": "Load failed, tap to retry"},
+    "musicol_empty_playlist": {"zh_cn": "歌单为空", "en_us": "Playlist is empty"}
   }
 }
