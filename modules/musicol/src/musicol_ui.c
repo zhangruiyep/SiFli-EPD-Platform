@@ -6,6 +6,9 @@
 #include "musicol_internal.h"
 #include "musicol_icons.h"
 
+/* 播放期间刷新 LVGL 活跃时间的周期（毫秒）。 */
+#define MUSICOL_AWAKE_TIMER_MS 1000
+
 static musicol_page_t *s_page;
 
 static const char *status_text(const musicol_snapshot_t *snapshot)
@@ -108,8 +111,8 @@ static void layout(musicol_page_t *page)
     int lyrics_height = LV_MAX(0, times_y - gap - y);
     lv_obj_set_pos(page->lyrics, area.x1, y);
     lv_obj_set_size(page->lyrics, width, lyrics_height);
-    int lyric_row = lv_font_get_line_height(epd_app_font_role(EPD_FONT_BODY)) +
-                    epd_ui_px(10);
+    int lyric_row = lv_font_get_line_height(epd_app_font_role(EPD_FONT_TITLE)) +
+                    epd_ui_px(8);
     /* 子对象坐标相对歌词容器，不要再叠加 area.y1。 */
     int lyric_top = (lyrics_height - lyric_row * MUSICOL_LYRIC_ROWS) / 2;
     if (lyric_top < 0) lyric_top = 0;
@@ -234,8 +237,8 @@ static void lyric_apply(musicol_page_t *page, const musicol_snapshot_t *snapshot
     if (track && track->lyric_count)
         center = snapshot->lyric_line < 0 ? 0 : snapshot->lyric_line;
 
-    const lv_font_t *normal = epd_app_font_role(EPD_FONT_BODY);
-    const lv_font_t *current_font = epd_app_font_style(EPD_FONT_BODY, EPD_FONT_STYLE_BOLD);
+    const lv_font_t *normal = epd_app_font_role(EPD_FONT_TITLE);
+    const lv_font_t *current_font = epd_app_font_style(EPD_FONT_TITLE, EPD_FONT_STYLE_BOLD);
     const int middle = MUSICOL_LYRIC_ROWS / 2;
     for (int i = 0; i < MUSICOL_LYRIC_ROWS; ++i)
     {
@@ -408,7 +411,7 @@ static void page_create(musicol_page_t *page)
     for (int i = 0; i < MUSICOL_LYRIC_ROWS; ++i)
     {
         lv_obj_t *lyric = epd_app_label(page->lyrics, "", 0, 0, 0,
-                                        epd_app_font_role(EPD_FONT_BODY));
+                                        epd_app_font_role(EPD_FONT_TITLE));
         lv_label_set_long_mode(lyric, LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_align(lyric, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_color(lyric, lv_color_hex(0x666666), 0);
@@ -442,6 +445,18 @@ static void page_create(musicol_page_t *page)
                                     stop_clicked, page, NULL);
 }
 
+/* 播放/连接期间每秒刷新一次 LVGL 活跃时间：平台的锁屏超时依据
+ * lv_display_get_inactive_time() 判定，刷新它即可在放歌时禁止锁屏。暂停、
+ * 停止与出错时不刷新，锁屏按设置正常触发。 */
+static void awake_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    musicol_snapshot_t snapshot;
+    musicol_snapshot_get(&snapshot);
+    if (snapshot.state == MUSICOL_PLAYING || snapshot.state == MUSICOL_CONNECTING)
+        lv_display_trigger_activity(NULL);
+}
+
 static void page_message(gui_app_msg_type_t message)
 {
     musicol_page_t *page = gui_app_this_page_memory();
@@ -453,6 +468,7 @@ static void page_message(gui_app_msg_type_t message)
         page->shown_revision = 0;
         page->shown_track = NULL;
         page->shown_lyric = -2;
+        page->awake = lv_timer_create(awake_tick, MUSICOL_AWAKE_TIMER_MS, NULL);
         localize(page);
         s_page = page;
         /* 只订阅设置变化。EPD_SERVICE_UI_DISPLAY 在每帧面板刷新后发出，而本页
@@ -467,6 +483,11 @@ static void page_message(gui_app_msg_type_t message)
     {
         musicol_command(MUSICOL_CMD_STOP);
         epd_app_ui_listen(page->screen, 0, NULL, NULL);
+        if (page->awake)
+        {
+            lv_timer_delete(page->awake);
+            page->awake = NULL;
+        }
         if (s_page == page) s_page = NULL;
     }
 }
@@ -474,6 +495,12 @@ static void page_message(gui_app_msg_type_t message)
 void musicol_ui_update(void)
 {
     musicol_page_t *page = s_page;
+    /* 整张歌单都不可播放：服务已发布空闲态，这里回到列表页让用户重选。 */
+    if (musicol_playlist_exhausted_take())
+    {
+        if (page) musicol_list_open();
+        return;
+    }
     if (!page) return;
     if (page->locale_revision != epd_locale_revision())
     {

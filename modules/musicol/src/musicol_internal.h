@@ -72,11 +72,13 @@ unsigned long musicol_ms(void);
 #define MUSICOL_WAIT_NETWORK_MS 10000
 #define MUSICOL_TAIL_WAIT_MS 30000
 
-/* R6：歌单固定 3778678，向服务端只请求前 MUSICOL_PLAYLIST_MAX 首
- * （n=…&s=0 是服务端限额，不是本地截断）。封面按实际显示尺寸向网易云
- * 要缩略图（?param=WxH），避免下载原图再在本地缩小。 */
+/* R6：歌单默认取 mp3online 项目使用的 2819914042（Jp New Weekly），向服务端
+ * 只请求前 MUSICOL_PLAYLIST_MAX 首（n=…&s=0 是服务端限额，不是本地截断）。
+ * 封面按实际显示尺寸向网易云要缩略图（?param=WxH），避免下载原图再在本地缩小。
+ * 原默认歌单保留备查： */
+/* #define MUSICOL_PLAYLIST_ID 3778678u */
 #define MUSICOL_SONG_ID "33894312"
-#define MUSICOL_PLAYLIST_ID 3778678u
+#define MUSICOL_PLAYLIST_ID 2819914042u
 #define MUSICOL_PLAYLIST_MAX 20
 #define MUSICOL_SONG_ID_MAX 24
 #define MUSICOL_COVER_DESIGN_PX 220u
@@ -218,6 +220,8 @@ bool musicol_command_prev(void);
 bool musicol_command_next(void);
 /* 打开歌单列表子页（UI 线程）。 */
 void musicol_list_open(void);
+/* 一轮自动跳过已把整张歌单都试过一遍；UI 线程取走（一次性）后返回列表页。 */
+bool musicol_playlist_exhausted_take(void);
 
 /* ---- R4：播放前一次性预取元数据/歌词/封面/歌单，播放中不再发 HTTP ---- */
 /* 预取用的 HTTPS GET：成功返回 PSRAM 中 NUL 结尾的正文，调用方用
@@ -301,6 +305,8 @@ typedef struct
     lv_obj_t *elapsed, *duration, *progress;
     lv_obj_t *queue_button, *previous_button, *play_button, *play_icon;
     lv_obj_t *next_button, *stop_button;
+    /* 播放期间周期性刷新 LVGL 活跃时间，阻止锁屏超时。 */
+    lv_timer_t *awake;
     int playing;
     uint32_t locale_revision, scale_revision;
     uint32_t shown_revision;

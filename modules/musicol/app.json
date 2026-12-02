@@ -1,7 +1,7 @@
 {
   "abi": 2,
   "id": "musicol",
-  "version": 7,
+  "version": 10,
   "data_version": 1,
   "name": "在线音乐",
   "default_locale": "zh_cn",

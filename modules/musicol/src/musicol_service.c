@@ -25,6 +25,10 @@ static volatile int s_pending_delta;
 /* 当前歌单下标与已加载到 s_working.track 的下标。 */
 static int s_index = -1;
 static int s_loaded_index = -1;
+/* 自动跳过：本轮已连续尝试的不可播放曲目数；整张歌单都试过一遍后置位
+ * s_playlist_exhausted，由 UI 线程取走并返回列表页。 */
+static int s_skip_tried;
+static volatile bool s_playlist_exhausted;
 
 static rt_tick_t s_clock_start;
 static musicol_snapshot_t s_published = { .revision = 1u };
@@ -199,6 +203,9 @@ static bool request_switch(int index, int delta)
     s_switch = true;
     s_stop = true;
     s_pause = false;
+    /* 用户主动切歌，结束上一轮的自动跳过计数。 */
+    s_skip_tried = 0;
+    s_playlist_exhausted = false;
     rt_hw_interrupt_enable(level);
     epd_service_wake(s_service);
     return true;
@@ -231,6 +238,8 @@ bool musicol_command(int command)
         s_switch = false;
         s_pending_index = -1;
         s_pending_delta = 0;
+        s_skip_tried = 0;
+        s_playlist_exhausted = false;
         rt_hw_interrupt_enable(level);
         if (s_service) epd_service_wake(s_service);
         return true;
@@ -271,6 +280,8 @@ bool musicol_command(int command)
         s_switch = false;
         s_pending_index = -1;
         s_pending_delta = 0;
+        s_skip_tried = 0;
+        s_playlist_exhausted = false;
     }
     else if (command == MUSICOL_CMD_LOAD_PLAYLIST && !s_busy)
     {
@@ -287,6 +298,17 @@ bool musicol_command(int command)
     }
     epd_service_wake(s_service);
     return true;
+}
+
+/* 一次性取走“整张歌单都不可播放”的标志；UI 线程据此回到列表页。 */
+bool musicol_playlist_exhausted_take(void)
+{
+    if (!s_playlist_exhausted) return false;
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool taken = s_playlist_exhausted;
+    s_playlist_exhausted = false;
+    rt_hw_interrupt_enable(level);
+    return taken;
 }
 
 /* A cached CDN URL is only good while it still serves the body: an expired
@@ -337,6 +359,9 @@ static void play_track(void)
 {
     musicol_stream_t stream = {0};
     epd_http_stream_response_t response = {0};
+    /* 服务端以 3xx/4xx 明确拒绝这首歌（例如外链 302 指向自身、CDN 对过期
+     * token 回 403）时置位：从未出声的这类曲目按歌单顺序逐首跳过。 */
+    bool unplayable = false;
 
     /* 环形缓冲按需分配：background 应用在开机阶段就会被平台拉起，这里若在
      * run() 里初始化会白白常驻 32 KB。失败时保留标志，下次播放再试。 */
@@ -415,6 +440,8 @@ static void play_track(void)
             {
                 rt_kprintf("[musicol] redirect failed attempt=%u/%u ms=%lu\n", fresh,
                            MUSICOL_ATTEMPTS, musicol_ms());
+                /* 解析失败分不清是网络还是曲目问题，按网络错误处理，不跳歌。 */
+                unplayable = false;
                 continue;
             }
             uint32_t before = stream.received;
@@ -423,6 +450,7 @@ static void play_track(void)
             {
                 rt_kprintf("[musicol] head unusable attempt=%u/%u status=%d ms=%lu\n", fresh,
                            MUSICOL_ATTEMPTS, response.status, musicol_ms());
+                unplayable = response.status >= 300 && response.status < 500;
                 cdn_valid = false;
                 /* 重试前丢掉这半截数据，避免 ring 里残留上一次的字节。 */
                 mp3_ring_buffer_reset();
@@ -431,6 +459,7 @@ static void play_track(void)
                 continue;
             }
             /* 首段已经可用：ring 里已有开头数据，立刻去开解码器，不再重试。 */
+            unplayable = false;
             break;
         }
 
@@ -439,6 +468,7 @@ static void play_track(void)
             /* 主请求从首段末尾续传；解码器此时才启动，ring 里已有开头数据。 */
             stream.resuming = true;
             if (!start_playback(&stream)) head_ok = false;
+            else s_skip_tried = 0; /* 这首能播，自动跳过计数清零。 */
         }
 
         unsigned resumes = 0;
@@ -532,8 +562,29 @@ static void play_track(void)
      * 出错、被停止或正在切歌都不自动续播，防止失败连跳。 */
     bool advance = error == MUSICOL_ERR_NONE && s_play_end && !musicol_cancelled() &&
                    playlist_count() > 1;
+    /* 从未出声且服务端以 3xx/4xx 拒绝：这首不可播放，按歌单顺序换下一首。
+     * 不做“连续 N 首”提前放弃，一直试到整张歌单都试过一遍才回列表。 */
+    bool skip = !stream.started && unplayable && !musicol_cancelled() &&
+                playlist_count() > 0;
     s_busy = false;
-    if (advance)
+    if (skip)
+    {
+        ++s_skip_tried;
+        if (s_skip_tried < playlist_count())
+        {
+            s_advance = true;
+        }
+        else
+        {
+            /* 整张歌单都不可播放：发布空闲态，UI 取走标志后打开列表页。 */
+            s_skip_tried = 0;
+            s_playlist_exhausted = true;
+            publish(MUSICOL_IDLE, MUSICOL_ERR_NONE);
+            rt_kprintf("[musicol] playlist exhausted count=%d ms=%lu\n",
+                       playlist_count(), musicol_ms());
+        }
+    }
+    else if (advance)
     {
         s_advance = true;
     }
@@ -541,8 +592,9 @@ static void play_track(void)
     {
         publish(error ? MUSICOL_ERROR : MUSICOL_IDLE, error);
     }
-    rt_kprintf("[musicol] play done state=%d error=%d index=%d advance=%d ms=%lu\n",
-               error ? MUSICOL_ERROR : MUSICOL_IDLE, error, s_index, advance, musicol_ms());
+    rt_kprintf("[musicol] play done state=%d error=%d index=%d advance=%d skip=%d tried=%d ms=%lu\n",
+               error ? MUSICOL_ERROR : MUSICOL_IDLE, error, s_index, advance, skip,
+               s_skip_tried, musicol_ms());
 }
 
 static void run(epd_service_t *service)
@@ -556,6 +608,8 @@ static void run(epd_service_t *service)
     s_advance = false;
     s_pending_index = -1;
     s_pending_delta = 0;
+    s_skip_tried = 0;
+    s_playlist_exhausted = false;
     s_clock_start = rt_tick_get();
     publish(MUSICOL_IDLE, MUSICOL_ERR_NONE);
 
@@ -654,6 +708,22 @@ void musicol_module_init(void)
 {
     if (!s_commands)
         s_commands = rt_mq_create("musicol", sizeof(int), MUSICOL_COMMANDS, RT_IPC_FLAG_FIFO);
+
+    /* 页面退出后保留模块与运行状态（STATE 留存），下次打开直接复用。
+     * 否则模块会停在“已加载但非常驻”状态：导航清理阶段会把它当成未退出的
+     * 旧应用并永久等待，表现为退出后再次点击提示“应用打开失败，请重试”。 */
+    epd_app_background_snapshot_t background;
+    if (epd_app_background_get(&background) == EPD_MEMORY_OK &&
+        background.effective != EPD_APP_BG_STATE)
+    {
+        const epd_app_background_policy_t retention = {
+            .mode = EPD_APP_BG_STATE,
+            .group = EPD_APP_TASK_GROUP_NONE,
+            .after_tasks = EPD_APP_BG_RELEASE
+        };
+        rt_kprintf("[musicol] retain set=%d\n",
+                   (int)epd_app_background_set(&retention, NULL));
+    }
 }
 
 void musicol_module_cleanup(void)
