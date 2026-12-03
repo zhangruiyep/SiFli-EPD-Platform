@@ -615,6 +615,8 @@ static lv_obj_t *screen_prepare(musicol_page_t *page)
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
     lv_obj_set_style_text_color(screen, lv_color_black(), 0);
     lv_obj_set_style_text_font(screen, epd_app_font(), 0);
+    /* 声明为普通页面，否则 shell 视为沉浸式页面并隐藏系统状态栏。 */
+    epd_app_header(screen);
     page->screen = screen;
     page->back = epd_app_back_button(screen);
     page->title = epd_app_label(screen, "", 0, 0, 0, epd_app_font_role(EPD_FONT_TITLE));
