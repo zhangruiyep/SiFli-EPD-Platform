@@ -5,9 +5,12 @@
  * 歌词只在行变化时刷新；列表按钮打开歌单子页，上一曲/下一曲按当前下标切歌。 */
 #include "musicol_internal.h"
 #include "musicol_icons.h"
+#include "platform/epd_sound.h"
 
 /* 播放期间刷新 LVGL 活跃时间的周期（毫秒）。 */
 #define MUSICOL_AWAKE_TIMER_MS 1000
+/* 音量弹层无操作自动关闭的超时时间。 */
+#define MUSICOL_VOLUME_TIMEOUT_MS 5000
 
 static musicol_page_t *s_page;
 
@@ -143,8 +146,8 @@ static void layout(musicol_page_t *page)
     lv_obj_set_pos(page->next_button, x, row_y + (row_height - side) / 2);
     lv_obj_set_size(page->next_button, side, side);
     x += side + spacing;
-    lv_obj_set_pos(page->stop_button, x, row_y + (row_height - side) / 2);
-    lv_obj_set_size(page->stop_button, side, side);
+    lv_obj_set_pos(page->volume_button, x, row_y + (row_height - side) / 2);
+    lv_obj_set_size(page->volume_button, side, side);
     page->scale_revision = epd_ui_scale_revision();
 }
 
@@ -419,10 +422,169 @@ static void play_clicked(lv_event_t *event)
     status_update(page, &snapshot);
 }
 
-static void stop_clicked(lv_event_t *event)
+/* 音量弹层：控制栏最右按钮打开垂直音量条，直接写系统设置的媒体音量；
+ * 再次点按钮或点遮罩关闭。 */
+static void volume_popup_close(musicol_page_t *page)
 {
-    (void)event;
-    musicol_command(MUSICOL_CMD_STOP);
+    if (page->volume_timer)
+    {
+        lv_timer_delete(page->volume_timer);
+        page->volume_timer = NULL;
+    }
+    if (page->volume_anim)
+    {
+        epd_app_animation_end(page->screen);
+        page->volume_anim = false;
+    }
+    if (page->volume_popup)
+    {
+        lv_obj_delete(page->volume_popup);
+        page->volume_popup = NULL;
+    }
+    page->volume_slider = NULL;
+    page->volume_value = NULL;
+}
+
+static void volume_timeout_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    if (s_page) volume_popup_close(s_page);
+}
+
+/* 弹层内的任何操作都重置自动关闭计时。 */
+static void volume_touch_reset(musicol_page_t *page)
+{
+    if (page->volume_timer) lv_timer_reset(page->volume_timer);
+}
+
+static void volume_shield_clicked(lv_event_t *event)
+{
+    volume_popup_close(lv_event_get_user_data(event));
+}
+
+/* 卡片与滑块上的点击不回传到遮罩，避免操作时误关闭。 */
+static void volume_card_clicked(lv_event_t *event)
+{
+    lv_event_stop_bubbling(event);
+    volume_touch_reset(lv_event_get_user_data(event));
+}
+
+static void volume_slider_pressed(lv_event_t *event)
+{
+    musicol_page_t *page = lv_event_get_user_data(event);
+    volume_touch_reset(page);
+    if (!page->volume_anim) page->volume_anim = epd_app_animation_begin(page->screen);
+}
+
+static void volume_slider_released(lv_event_t *event)
+{
+    musicol_page_t *page = lv_event_get_user_data(event);
+    if (!page->volume_anim) return;
+    epd_app_animation_end(page->screen);
+    page->volume_anim = false;
+}
+
+static void volume_slider_changed(lv_event_t *event)
+{
+    musicol_page_t *page = lv_event_get_user_data(event);
+    int value = lv_slider_get_value(page->volume_slider);
+    char text[8];
+    rt_snprintf(text, sizeof(text), "%d%%", value);
+    epd_app_text(page->volume_value, text);
+    epd_sound_set_volume(EPD_SOUND_MEDIA, (unsigned)value);
+    volume_touch_reset(page);
+}
+
+static void volume_clicked(lv_event_t *event)
+{
+    musicol_page_t *page = lv_event_get_user_data(event);
+    if (page->volume_popup)
+    {
+        volume_popup_close(page);
+        return;
+    }
+
+    lv_area_t area;
+    epd_ui_content_area(page->screen, &area);
+    int width = area.x2 - area.x1 + 1, height = area.y2 - area.y1 + 1;
+    /* 窄卡片：水平中心与音量按钮对齐，底边距按钮顶部 24px。
+     * 这里全部用 epd_ui_px()：epd_ui_touch() 有 56px 下限，
+     * 会把细轨道和圆点撑成又宽又粗的方块。 */
+    int card_width = epd_ui_px(96);
+    int card_height = epd_ui_px(440);
+    int card_x = lv_obj_get_x(page->volume_button) + lv_obj_get_width(page->volume_button) / 2
+                 - card_width / 2;
+    int card_y = lv_obj_get_y(page->volume_button) - epd_ui_px(24) - card_height;
+    if (card_x < area.x1) card_x = area.x1;
+    if (card_x + card_width > area.x2) card_x = area.x2 - card_width;
+    if (card_y < area.y1) card_y = area.y1;
+
+    /* 透明遮罩接收弹层外的点击；卡片是遮罩的子对象，点击时停止冒泡。 */
+    lv_obj_t *shield = epd_app_panel(page->screen, area.x1, area.y1, width, height);
+    lv_obj_set_style_bg_opa(shield, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(shield, 0, 0);
+    lv_obj_add_event_cb(shield, volume_shield_clicked, LV_EVENT_CLICKED, page);
+
+    lv_obj_t *card = epd_app_panel(shield, card_x - area.x1, card_y - area.y1,
+                                   card_width, card_height);
+    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(card, volume_card_clicked, LV_EVENT_CLICKED, page);
+    lv_obj_set_style_radius(card, epd_ui_px(22), 0);
+    lv_obj_set_style_border_width(card, epd_ui_px(2), 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(0xCCCCCC), 0);
+
+    /* 细轨道 + 圆点滑块：视觉宽 10px，点击区域向两侧扩展，便于触摸。
+     * 先去掉主题默认样式，再逐部件设置；指示条和圆点必须显式给
+     * bg_opa，否则默认透明，指示条不显示、圆点只剩一圈边框。 */
+    int slider_width = epd_ui_px(10);
+    int slider_height = epd_ui_px(310);
+    lv_obj_t *slider = lv_slider_create(card);
+    lv_obj_remove_style_all(slider);
+    lv_obj_set_size(slider, slider_width, slider_height);
+    lv_obj_set_pos(slider, (card_width - slider_width) / 2, epd_ui_px(34));
+    lv_obj_set_ext_click_area(slider, epd_ui_px(20));
+    lv_slider_set_range(slider, 0, 100);
+    /* 轨道（未播放部分）。 */
+    lv_obj_set_style_bg_color(slider, lv_color_hex(0xE3E3E3), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(slider, epd_ui_px(5), LV_PART_MAIN);
+    /* 已播放部分：从底部到圆点。 */
+    lv_obj_set_style_bg_color(slider, lv_color_black(), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(slider, epd_ui_px(5), LV_PART_INDICATOR);
+    /* 圆点：垂直滑块的圆点直径取对象宽度，再用 knob 四周 padding
+     * 撑到 18px（10 + 4×2）；width/height 样式对圆点无效。
+     * pad_all 未导出到 RTM，这里按四个方向分别设置。 */
+    lv_obj_set_style_pad_left(slider, epd_ui_px(4), LV_PART_KNOB);
+    lv_obj_set_style_pad_right(slider, epd_ui_px(4), LV_PART_KNOB);
+    lv_obj_set_style_pad_top(slider, epd_ui_px(4), LV_PART_KNOB);
+    lv_obj_set_style_pad_bottom(slider, epd_ui_px(4), LV_PART_KNOB);
+    lv_obj_set_style_radius(slider, LV_RADIUS_CIRCLE, LV_PART_KNOB);
+    lv_obj_set_style_bg_color(slider, lv_color_white(), LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, LV_PART_KNOB);
+    lv_obj_set_style_border_width(slider, epd_ui_px(2), LV_PART_KNOB);
+    lv_obj_set_style_border_color(slider, lv_color_black(), LV_PART_KNOB);
+
+    unsigned volume = 100;
+    epd_sound_snapshot_t sound;
+    if (epd_sound_read(&sound)) volume = sound.volume[EPD_SOUND_MEDIA];
+    lv_slider_set_value(slider, (int32_t)volume, LV_ANIM_OFF);
+
+    char text[8];
+    rt_snprintf(text, sizeof(text), "%u%%", volume);
+    lv_obj_t *value = epd_app_label(card, text, 0, card_height - epd_ui_px(58),
+                                    card_width, epd_app_font_role(EPD_FONT_SMALL));
+    lv_obj_set_style_text_align(value, LV_TEXT_ALIGN_CENTER, 0);
+
+    lv_obj_add_event_cb(slider, volume_slider_changed, LV_EVENT_VALUE_CHANGED, page);
+    lv_obj_add_event_cb(slider, volume_slider_pressed, LV_EVENT_PRESSED, page);
+    lv_obj_add_event_cb(slider, volume_slider_released, LV_EVENT_RELEASED, page);
+    lv_obj_add_event_cb(slider, volume_slider_released, LV_EVENT_PRESS_LOST, page);
+
+    page->volume_popup = shield;
+    page->volume_slider = slider;
+    page->volume_value = value;
+    page->volume_timer = lv_timer_create(volume_timeout_tick, MUSICOL_VOLUME_TIMEOUT_MS, NULL);
 }
 
 static void queue_clicked(lv_event_t *event)
@@ -518,8 +680,8 @@ static void page_create(musicol_page_t *page)
     lv_obj_set_style_border_color(page->play_button, lv_color_black(), 0);
     page->next_button = icon_button(screen, musicol_icon(MUSICOL_ICON_NEXT, scale),
                                     next_clicked, page, NULL);
-    page->stop_button = icon_button(screen, musicol_icon(MUSICOL_ICON_STOP, scale),
-                                    stop_clicked, page, NULL);
+    page->volume_button = icon_button(screen, musicol_icon(MUSICOL_ICON_VOLUME, scale),
+                                      volume_clicked, page, NULL);
 }
 
 /* 播放/连接期间每秒刷新一次 LVGL 活跃时间：平台的锁屏超时依据
@@ -562,6 +724,7 @@ static void page_message(gui_app_msg_type_t message)
     }
     else if (message == GUI_APP_MSG_ONSTOP)
     {
+        volume_popup_close(page);
         musicol_command(MUSICOL_CMD_STOP);
         epd_app_ui_listen(page->screen, 0, NULL, NULL);
         if (page->awake)

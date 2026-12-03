@@ -308,7 +308,11 @@ typedef struct
     /* 底部：只读进度、时间与五个控制按钮。 */
     lv_obj_t *elapsed, *duration, *progress;
     lv_obj_t *queue_button, *previous_button, *play_button, *play_icon;
-    lv_obj_t *next_button, *stop_button;
+    lv_obj_t *next_button, *volume_button;
+    /* 音量弹层：遮罩、垂直滑块与百分比文本，关闭时按遮罩一并删除。 */
+    lv_obj_t *volume_popup, *volume_slider, *volume_value;
+    lv_timer_t *volume_timer;
+    bool volume_anim;
     /* 播放期间周期性刷新 LVGL 活跃时间，阻止锁屏超时。 */
     lv_timer_t *awake;
     int playing;

@@ -9,7 +9,7 @@
     "pause": "regular/media/pause",
     "previous": "regular/media/skip_previous",
     "next": "regular/media/skip_forward",
-    "stop": "regular/media/stop",
+    "volume": "regular/media/volume",
     "queue": "regular/media/playlist",
     "music": "regular/media/music"
   }

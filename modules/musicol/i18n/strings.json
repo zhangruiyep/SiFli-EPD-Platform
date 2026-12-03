@@ -6,7 +6,7 @@
     "musicol_play": {"zh_cn": "播放", "en_us": "Play"},
     "musicol_pause": {"zh_cn": "暂停", "en_us": "Pause"},
     "musicol_resume": {"zh_cn": "继续", "en_us": "Resume"},
-    "musicol_stop": {"zh_cn": "停止", "en_us": "Stop"},
+    "musicol_volume": {"zh_cn": "音量", "en_us": "Volume"},
     "musicol_idle": {"zh_cn": "就绪", "en_us": "Ready"},
     "musicol_connecting": {"zh_cn": "连接中…", "en_us": "Connecting..."},
     "musicol_playing": {"zh_cn": "播放中", "en_us": "Playing"},

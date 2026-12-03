@@ -9,7 +9,7 @@ const icons = [
   {name: 'play_large', source: 'play', size: 80},
   {name: 'previous', source: 'previous', size: 48},
   {name: 'next', source: 'next', size: 48},
-  {name: 'stop', source: 'stop', size: 48},
+  {name: 'volume', source: 'volume', size: 48},
   {name: 'queue', source: 'queue', size: 48},
   {name: 'music_large', source: 'music', size: 112}
 ];
