@@ -4,7 +4,7 @@
 
 ## 1. 软件版权
 
-- 本应用代码作为 SiFli-EPD-Platform 的一部分，遵循仓库根目录 [LICENSE](../../../LICENSE) 中的 Apache License 2.0。
+- 本应用代码遵循仓库根目录 [LICENSE](../../../LICENSE) 中的 Apache License 2.0。
 - 应用内使用的第三方组件（如 LVGL、mbedTLS 等）分别归其原作者所有，并遵循各自的许可证；相关许可证随对应源码或资源提供。
 - 应用图标来自 [MingCute](https://github.com/mingcute-design/mingcute-icons)（v3.0.2），遵循 Apache License 2.0，许可文本见 `assets/controls/LICENSE.txt` 与 `assets/icon.LICENSE.txt`。
 

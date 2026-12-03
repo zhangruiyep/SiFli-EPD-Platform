@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | 待评审（评审通过后进入 P0） |
+| 状态 | 已实施（本文件为早期评估与方案记录，实际进度见 `musicol-development-plan.md`） |
 | 源工程 | `E:\work\Github\mp3online`（SF32LB52x 手表，蓝牙 PAN 联网） |
 | 目标工程 | `SiFli-EPD-Platform`（SF32LB57 + EPD，WLAN/PAN 联网） |
 | 应用标识 | `id = musicol`，显示名 `在线音乐`（en: `Online Music`） |
