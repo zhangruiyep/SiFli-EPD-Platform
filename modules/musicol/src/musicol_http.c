@@ -125,14 +125,13 @@ bool fetch_head(const musicol_url_t *url, musicol_stream_t *stream,
     request.on_body = head_body;
     request.user = stream;
 
-    rt_kprintf("[musicol] head start host=%s port=%u range=%s ms=%lu\n", url->host,
-               (unsigned)url->port, range, musicol_ms());
     bool ok = epd_http_stream_perform(&request, response);
-    rt_kprintf("[musicol] head done ok=%d status=%d stage=%s detail=%d body=%u recv=%u"
-               " len=%u ms=%lu\n",
-               ok, response->status, response->stage ? response->stage : "-", response->detail,
-               (unsigned)response->body_bytes, (unsigned)stream->received,
-               (unsigned)stream->content_length, musicol_ms());
+    if (!ok || response->status != 200)
+    {
+        rt_kprintf("[musicol] head failed ok=%d status=%d stage=%s detail=%d body=%u ms=%lu\n",
+                   ok, response->status, response->stage ? response->stage : "-",
+                   response->detail, (unsigned)response->body_bytes, musicol_ms());
+    }
     return ok && stream->content_length > 0 && stream->received > 0;
 }
 
@@ -180,13 +179,15 @@ bool stream_url(const musicol_url_t *url, musicol_stream_t *stream,
     request.on_body = stream_body;
     request.user = stream;
 
-    rt_kprintf("[musicol] http start host=%s port=%u range=%s ms=%lu\n", url->host,
-               (unsigned)url->port, stream->resuming ? range : "-", musicol_ms());
     bool ok = epd_http_stream_perform(&request, response);
-    rt_kprintf("[musicol] http done ok=%d status=%d stage=%s detail=%d body=%u recv=%u len=%u"
-               " underruns=%u ms=%lu\n",
-               ok, response->status, response->stage ? response->stage : "-", response->detail,
-               (unsigned)response->body_bytes, (unsigned)stream->received,
-               (unsigned)stream->content_length, (unsigned)stream->underruns, musicol_ms());
+    if (!ok || response->status != (stream->resuming ? 206 : 200))
+    {
+        rt_kprintf("[musicol] http failed ok=%d status=%d stage=%s detail=%d body=%u recv=%u"
+                   " len=%u underruns=%u ms=%lu\n",
+                   ok, response->status, response->stage ? response->stage : "-",
+                   response->detail, (unsigned)response->body_bytes,
+                   (unsigned)stream->received, (unsigned)stream->content_length,
+                   (unsigned)stream->underruns, musicol_ms());
+    }
     return ok;
 }

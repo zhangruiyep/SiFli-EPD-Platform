@@ -384,22 +384,12 @@ static void play_track(void)
     /* 超时按真实时间计算：被饿死时 mdelay(100) 会一次睡过去很久，按次数计会
      * 把一分钟的等待报成几百毫秒。 */
     rt_tick_t wait_from = rt_tick_get();
-    unsigned wait_iters = 0;
 
     while (!network_ready())
     {
         if (musicol_cancelled()) break;
         if (since_ms(wait_from) >= MUSICOL_WAIT_NETWORK_MS) break;
         rt_thread_mdelay(100);
-        ++wait_iters;
-    }
-    {
-        network_snapshot_t net = {0};
-
-        network_snapshot(&net);
-        rt_kprintf("[musicol] network ready=%d iters=%u wait=%lums src=%d ip=0x%08lx ms=%lu\n",
-                   network_ready(), wait_iters, since_ms(wait_from), (int)net.source,
-                   (unsigned long)net.address, musicol_ms());
     }
 
     if (musicol_cancelled())
@@ -484,23 +474,14 @@ static void play_track(void)
                 {
                     stream.paused = true;
                     mp3ctrl_pause(stream.ctrl);
-                    rt_kprintf("[musicol] pause ring=%u at=%u ms=%lu\n",
-                               (unsigned)mp3_ring_buffer_data_len(),
-                               (unsigned)stream.received, musicol_ms());
                 }
                 while (musicol_paused() && !musicol_cancelled()) rt_thread_mdelay(50);
                 if (musicol_cancelled()) break;
                 stream.paused = false;
                 mp3ctrl_resume(stream.ctrl);
                 musicol_state_set(MUSICOL_PLAYING);
-                rt_kprintf("[musicol] resume at=%u ring=%u ms=%lu\n",
-                           (unsigned)stream.received,
-                           (unsigned)mp3_ring_buffer_data_len(), musicol_ms());
             }
             resumes++;
-            rt_kprintf("[musicol] resume %u/%u at=%u len=%u ms=%lu\n", resumes,
-                       MUSICOL_RESUMES, (unsigned)stream.received,
-                       (unsigned)stream.content_length, musicol_ms());
             uint32_t before = stream.received;
             stream_url(&cdn, &stream, &response);
             if (musicol_cancelled()) break;
@@ -534,8 +515,6 @@ static void play_track(void)
                         stream.paused = true;
                         mp3ctrl_pause(stream.ctrl);
                         musicol_state_set(MUSICOL_PAUSED);
-                        rt_kprintf("[musicol] pause tail ring=%u ms=%lu\n",
-                                   (unsigned)mp3_ring_buffer_data_len(), musicol_ms());
                     }
                     rt_thread_mdelay(100);
                     continue;
@@ -545,13 +524,10 @@ static void play_track(void)
                     stream.paused = false;
                     mp3ctrl_resume(stream.ctrl);
                     musicol_state_set(MUSICOL_PLAYING);
-                    rt_kprintf("[musicol] resume tail ms=%lu\n", musicol_ms());
                 }
                 rt_thread_mdelay(100);
                 ++waited;
             }
-            rt_kprintf("[musicol] tail done end=%d ring=%u ms=%lu\n", s_play_end,
-                       (unsigned)mp3_ring_buffer_data_len(), musicol_ms());
             mp3ctrl_close(stream.ctrl);
             stream.ctrl = NULL;
         }
@@ -685,7 +661,6 @@ static void run(epd_service_t *service)
                     if (network_ready())
                     {
                         prefetch_metadata();
-                        rt_kprintf("[musicol] prepare index=%d ms=%lu\n", s_index, musicol_ms());
                     }
                     else
                     {
@@ -740,8 +715,7 @@ void musicol_module_init(void)
             .group = EPD_APP_TASK_GROUP_NONE,
             .after_tasks = EPD_APP_BG_RELEASE
         };
-        rt_kprintf("[musicol] retain set=%d\n",
-                   (int)epd_app_background_set(&retention, NULL));
+        epd_app_background_set(&retention, NULL);
     }
 }
 

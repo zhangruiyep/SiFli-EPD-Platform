@@ -105,23 +105,8 @@ static unsigned trace_ms(rt_tick_t from)
 {
     return (unsigned)((uint64_t)(rt_tick_t)(rt_tick_get() - from) * 1000u / RT_TICK_PER_SECOND);
 }
-
-static const char *trace_ip(char *out, uint32_t value)
-{
-    rt_snprintf(out, 16, "%u.%u.%u.%u", (unsigned)(value & 0xffu), (unsigned)((value >> 8) & 0xffu),
-                (unsigned)((value >> 16) & 0xffu), (unsigned)((value >> 24) & 0xffu));
-    return out;
-}
-
-static void trace_request(http_reader_t *reader, const char *what, int value)
-{
-    rt_kprintf("[http] %s ms=%u v=%d stage=%s\n", what, trace_ms(reader->start), value,
-               reader->response->stage ? reader->response->stage : "-");
-}
 #else
 #define trace_ms(from) ((void)(from), 0u)
-#define trace_ip(out, value) ((void)(out), (void)(value), "")
-#define trace_request(reader, what, value) ((void)(reader), (void)(what), (void)(value))
 #endif
 
 #if defined(BUILD_DLMODULE)
@@ -349,17 +334,6 @@ static bool body_reserve(http_reader_t *reader, char **body, size_t used,
 /* Plaintext HTTP exists for the musicol dlmodule only; the firmware copy stays
  * lean because every byte of ROM counts on this part. */
 #if defined(BUILD_DLMODULE)
-/* Per-second receive summary for the streaming path. `avail` reports bytes that
- * already reached the stack: zero means the peer sent nothing, non-zero means
- * the caller stopped reading. `calls` tells a blocked worker (no polling at
- * all) apart from a silent peer. Counters are only touched by the thread that
- * runs the request. */
-static rt_tick_t s_recv_report;
-static uint32_t s_recv_report_bytes;
-static uint32_t s_recv_report_calls;
-static uint32_t s_recv_report_want;
-static int s_recv_report_error;
-
 /* Plaintext HTTP reads and writes bypass mbedTLS entirely. MSG_DONTWAIT makes
  * the stack return immediately instead of parking inside one call, so the
  * request deadlines are always evaluated between attempts. */
@@ -367,36 +341,8 @@ static int plain_recv(http_reader_t *reader, unsigned char *buffer, size_t size)
 {
     int fd = reader->tls->server_fd.fd;
     if (fd < 0) return MBEDTLS_ERR_NET_INVALID_CONTEXT;
-    rt_tick_t tick = rt_tick_get();
     int result = (int)recv(fd, buffer, size, MSG_DONTWAIT);
     int error = result < 0 ? errno : 0;
-    /* recv is MSG_DONTWAIT, so a long call means it blocked inside lwIP rather
-     * than waiting for the peer. */
-    if (trace_ms(tick) >= 1000u)
-        rt_kprintf("[http] rx blk %ums ret=%d errno=%d ms=%u\n", trace_ms(tick), result, error,
-                   trace_ms(reader->start));
-    if (!s_recv_report) s_recv_report = tick;
-    ++s_recv_report_calls;
-    if (result > 0) s_recv_report_bytes += (uint32_t)result;
-    else if (result < 0)
-    {
-        ++s_recv_report_want;
-        s_recv_report_error = error;
-    }
-    if (trace_ms(s_recv_report) >= 1000u)
-    {
-        int avail = -1, socket_error = 0;
-        socklen_t socket_error_size = sizeof(socket_error);
-        ioctlsocket(fd, FIONREAD, &avail);
-        getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &socket_error_size);
-        rt_kprintf("[http] rx mon fd=%d gap=%ums d=%u calls=%u want=%u err=%d avail=%d so=%d\n",
-                   fd, trace_ms(s_recv_report), (unsigned)s_recv_report_bytes,
-                   (unsigned)s_recv_report_calls, (unsigned)s_recv_report_want,
-                   s_recv_report_error, avail, socket_error);
-        s_recv_report = rt_tick_get();
-        s_recv_report_bytes = s_recv_report_calls = s_recv_report_want = 0;
-        s_recv_report_error = 0;
-    }
     if (result > 0)
     {
         reader->progress = rt_tick_get();
@@ -488,12 +434,6 @@ static bool deliver(http_reader_t *reader, size_t count, size_t *used)
 {
     epd_http_stream_response_t *response = reader->stream_response;
     bool valid_data = false;
-#if defined(BUILD_DLMODULE)
-    /* First payload chunk: the point where connect/TLS/headers all succeeded. */
-    if (!response->first_data_received)
-        rt_kprintf("[http] body first=%u status=%d ms=%u\n", (unsigned)count,
-                   reader->response->status, trace_ms(reader->start));
-#endif
     if (count > reader->limit - *used) return fail(reader, "body-limit", -RT_EFULL);
     *used += count;
     response->body_bytes = *used;
@@ -648,12 +588,7 @@ static bool tls_connect(http_reader_t *reader CONNECTION_ARG)
     reader->response->stage = "dns";
     CONNECTION_STAGE(2, "dns");
     if (expired(reader)) return false;
-    trace_request(reader, "dns-begin", 0);
-#if defined(BUILD_DLMODULE)
-    rt_kprintf("[http] dns host=%s ms=%u\n", reader->request->host, trace_ms(reader->start));
-#endif
     ret = CONNECTION_RET(netconn_gethostbyname(reader->request->host, &ip));
-    trace_request(reader, "dns-end", ret);
     if (expired(reader)) return false;
     if (ret != ERR_OK) return fail(reader, "dns", ret);
     address.sin_family = AF_INET;
@@ -664,21 +599,8 @@ static bool tls_connect(http_reader_t *reader CONNECTION_ARG)
         return fail(reader, "network-no-route", -RT_ERROR);
     reader->response->stage = "tcp-connect";
     CONNECTION_STAGE(3, "tcp-connect");
-#if defined(BUILD_DLMODULE)
-    {
-        char target_text[16], local_text[16];
-        rt_kprintf("[http] tcp target=%s:%u ip=%s bind=%s source=%u ms=%u\n",
-                   reader->request->host, (unsigned)reader->port,
-                   trace_ip(target_text, address.sin_addr.s_addr),
-                   trace_ip(local_text, reader->route.address), (unsigned)reader->route.source,
-                   trace_ms(reader->start));
-    }
-#endif
     int fd = CONNECTION_RET(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (fd < 0) return fail(reader, "tcp-connect", errno);
-#if defined(BUILD_DLMODULE)
-    rt_kprintf("[http] socket fd=%d ms=%u\n", fd, trace_ms(reader->start));
-#endif
     reader->tls->server_fd.fd = fd;
     if (CONNECTION_RET(ioctlsocket(fd, FIONBIO, &nonblocking)) != 0) return fail(reader, "tcp-nonblock", errno);
     if (reader->stream)
@@ -698,7 +620,6 @@ static bool tls_connect(http_reader_t *reader CONNECTION_ARG)
     if (expired(reader)) return false;
     if (CONNECTION_RET(bind(fd, (struct sockaddr *)&local, sizeof(local))) != 0) return fail(reader, "tcp-bind", errno);
     ret = CONNECTION_RET(connect(fd, (struct sockaddr *)&address, sizeof(address)));
-    trace_request(reader, "tcp-connect", ret);
     unsigned wait_iter = 0;
     if (ret < 0)
     {
@@ -711,8 +632,6 @@ static bool tls_connect(http_reader_t *reader CONNECTION_ARG)
         socklen_t pending_size = sizeof(pending);
         if (CONNECTION_RET(getsockopt(fd, SOL_SOCKET, SO_ERROR, &pending, &pending_size)) != 0)
             return fail(reader, "tcp-connect", connect_errno ? connect_errno : -RT_ERROR);
-        rt_kprintf("[http] tcp connect ret=%d errno=%d pending=%d ms=%u\n", ret, connect_errno,
-                   pending, trace_ms(reader->start));
         if (pending) return fail(reader, "tcp-connect", pending);
         if (connect_errno && connect_errno != EINPROGRESS && connect_errno != EWOULDBLOCK)
             return fail(reader, "tcp-connect", connect_errno);
@@ -748,10 +667,6 @@ static bool tls_connect(http_reader_t *reader CONNECTION_ARG)
             if (CONNECTION_RET(getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &error_size)) != 0)
                 return fail(reader, "tcp-connect", errno ? errno : -RT_ERROR);
             (void)CONNECTION_RET(socket_error);
-#if defined(BUILD_DLMODULE)
-            rt_kprintf("[http] tcp writable iter=%u so_error=%d ms=%u\n", wait_iter, socket_error,
-                       trace_ms(reader->start));
-#endif
             if (socket_error) return fail(reader, "tcp-connect", socket_error);
             break;
         }
@@ -759,13 +674,9 @@ static bool tls_connect(http_reader_t *reader CONNECTION_ARG)
     }
     if (expired(reader)) return false;
 #if defined(BUILD_DLMODULE)
-    rt_kprintf("[http] tcp connected iter=%u ms=%u\n", wait_iter, trace_ms(reader->start));
-#endif
-#if defined(BUILD_DLMODULE)
     if (reader->plain)
     {
         /* Port 80: the transport is plain HTTP, so the socket is ready here. */
-        rt_kprintf("[http] plain connected fd=%d ms=%u\n", fd, trace_ms(reader->start));
         return true;
     }
 #endif
@@ -776,10 +687,6 @@ static bool tls_connect(http_reader_t *reader CONNECTION_ARG)
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
     diag->ssl_previous = reader->tls->ssl.state;
     diag->ssl_mark = rt_tick_get();
-#else
-#if defined(BUILD_DLMODULE)
-    unsigned hs_iter = 0;
-#endif
 #endif
     while (!expired(reader))
     {
@@ -806,19 +713,7 @@ static bool tls_connect(http_reader_t *reader CONNECTION_ARG)
             diag->ssl_elapsed = 0;
         }
 #else
-#if defined(BUILD_DLMODULE)
-        {
-            rt_tick_t hs_start = rt_tick_get();
-            ret = mbedtls_ssl_handshake(&reader->tls->ssl);
-            unsigned hs_ms = trace_ms(hs_start);
-            if (hs_iter < 2 || hs_ms >= 300u || (hs_iter % 32u) == 31u)
-                rt_kprintf("[http] hs iter=%u call_ms=%u state=%d ret=%d\n", hs_iter, hs_ms,
-                           reader->tls->ssl.state, ret);
-            ++hs_iter;
-        }
-#else
         ret = mbedtls_ssl_handshake(&reader->tls->ssl);
-#endif
 #endif
         reader->response->verify_flags = mbedtls_ssl_get_verify_result(&reader->tls->ssl);
         if (http_expired(reader)) return false;
@@ -826,10 +721,6 @@ static bool tls_connect(http_reader_t *reader CONNECTION_ARG)
         {
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED && !defined(BUILD_DLMODULE)
             if (reader->tls->ssl.state != MBEDTLS_SSL_HANDSHAKE_OVER) continue;
-#endif
-#if defined(BUILD_DLMODULE)
-            rt_kprintf("[http] tls ok state=%d verify=%lx ms=%u\n", reader->tls->ssl.state,
-                       (unsigned long)reader->response->verify_flags, trace_ms(reader->start));
 #endif
             if (reader->response->verify_flags) return fail(reader, "tls-verify", -RT_ERROR);
             return true;
@@ -1026,10 +917,6 @@ static bool receive_body(http_reader_t *reader, char *line, char **body, size_t 
             return fail(reader, "headers-framing", -RT_EINVAL);
         if (status >= 200) break;
     }
-#if defined(BUILD_DLMODULE)
-    rt_kprintf("[http] rx status=%d hdr_bytes=%u ms=%u\n", status, (unsigned)total,
-               trace_ms(reader->start));
-#endif
     reader->error_status = status >= 300;
     if (reader->stream && reader->error_status) reader->limit = EPD_HTTP_STREAM_ERROR_BODY_LIMIT;
     if (status == 204 || status == 304)
@@ -1167,13 +1054,11 @@ bool epd_http_core_perform(http_reader_t *reader, char **body, size_t *used, boo
     reader->tls = epd_app_alloc(sizeof(*reader->tls), EPD_APP_PSRAM);
     if (!reader->tls) { fail(reader, "tls-session-alloc", -RT_ENOMEM); goto finish; }
     memset(reader->tls, 0, sizeof(*reader->tls));
-    trace_request(reader, "alloc-ok", 0);
     reader->response->stage = "tls-init";
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
     connection_mark(&diag, 0, "tls-init");
 #endif
     reader->response->detail = mbedtls_client_init(reader->tls, "epd-http", 8);
-    trace_request(reader, "tls-init", reader->response->detail);
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
     diag.last_ret = reader->response->detail;
 #endif
@@ -1196,7 +1081,6 @@ bool epd_http_core_perform(http_reader_t *reader, char **body, size_t *used, boo
     connection_mark(&diag, 1, "tls-context");
 #endif
     reader->response->detail = mbedtls_client_context(reader->tls);
-    trace_request(reader, "tls-context", reader->response->detail);
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
     diag.last_ret = reader->response->detail;
 #endif
@@ -1213,9 +1097,6 @@ transport:
     reader->phase = 1;
     reader->progress = rt_tick_get();
     if (!send_request(reader)) goto finish;
-#if defined(BUILD_DLMODULE)
-    rt_kprintf("[http] tx ms=%u\n", trace_ms(reader->start));
-#endif
     reader->phase = 2;
     reader->phase_start = reader->progress = rt_tick_get();
     if (stream && stream->on_sent)
@@ -1299,28 +1180,14 @@ bool epd_http_stream_perform(const epd_http_stream_request_t *request,
     if (request->cancelled && request->cancelled(request->user)) {
         fail(&reader, "cancelled", -RT_EINTR); goto finish;
     }
-#if defined(BUILD_DLMODULE)
-    rt_tick_t stream_start = rt_tick_get();
-    /* The receive counters are static; clear them per request, otherwise the
-     * first report of a new connection mixes in the previous one's bytes. */
-    s_recv_report = 0;
-    s_recv_report_bytes = s_recv_report_calls = s_recv_report_want = 0;
-    s_recv_report_error = 0;
-#endif
     reader.memory_work = epd_activity_work_open(
         request->port == 80u ? STREAM_WORK_PSRAM : STREAM_WORK_TLS_PSRAM, STREAM_WORK_SRAM);
-#if defined(BUILD_DLMODULE)
-    rt_kprintf("[http] work open ok=%d ms=%u\n", reader.memory_work != NULL, trace_ms(stream_start));
-#endif
     if (!reader.memory_work) { fail(&reader, "memory-admission", -RT_ENOMEM); goto finish; }
     epd_activity_guard_t memory_guard;
     if (!epd_activity_work_enter(reader.memory_work, &memory_guard)) {
         epd_activity_work_close(reader.memory_work);
         fail(&reader, "memory-stopped", -RT_ENOMEM); goto finish;
     }
-#if defined(BUILD_DLMODULE)
-    rt_kprintf("[http] work enter ms=%u\n", trace_ms(stream_start));
-#endif
     complete = epd_http_core_perform(&reader, &body, &used, &gzip);
     epd_activity_work_leave(&memory_guard);
     epd_activity_work_close(reader.memory_work);

@@ -30,10 +30,6 @@ bool start_playback(musicol_stream_t *stream)
     stream->ctrl = mp3ctrl_open_ringbuffer(AUDIO_TYPE_LOCAL_MUSIC, NULL,
                                            stream->content_length, decoder_event, NULL);
     mp3_ring_buffer_probe_end();
-    rt_kprintf("[musicol] playback open h=%p len=%u buffered=%u owner=%lu ms=%lu\n",
-               (void *)stream->ctrl, (unsigned)stream->content_length,
-               (unsigned)mp3_ring_buffer_data_len(),
-               (unsigned long)epd_memory_owner_current(), musicol_ms());
     if (!stream->ctrl)
     {
         musicol_error_set(MUSICOL_ERR_AUDIO);
@@ -41,17 +37,14 @@ bool start_playback(musicol_stream_t *stream)
         return false;
     }
     played = mp3ctrl_play(stream->ctrl);
-    rt_kprintf("[musicol] playback play ret=%d ms=%lu\n", played, musicol_ms());
     if (played != 0)
     {
+        rt_kprintf("[musicol] playback play failed ret=%d ms=%lu\n", played, musicol_ms());
         musicol_error_set(MUSICOL_ERR_AUDIO);
         musicol_abort();
         return false;
     }
     stream->started = true;
     musicol_state_set(MUSICOL_PLAYING);
-    rt_kprintf("[musicol] playback start len=%u buffered=%u ms=%lu\n",
-               (unsigned)stream->content_length, (unsigned)mp3_ring_buffer_data_len(),
-               musicol_ms());
     return true;
 }

@@ -113,9 +113,6 @@ bool resolve_redirect(const musicol_url_t *source, musicol_url_t *target)
     request.user = &probe;
 
     bool ok = epd_http_stream_perform(&request, &response);
-    rt_kprintf("[musicol] redirect host=%s ok=%d status=%d stage=%s detail=%d found=%d ms=%lu\n",
-               source->host, ok, response.status, response.stage ? response.stage : "-",
-               response.detail, probe.found, musicol_ms());
     if (!ok || !probe.found) return false;
     if (!url_from_location(target, source, probe.location))
     {
@@ -123,7 +120,5 @@ bool resolve_redirect(const musicol_url_t *source, musicol_url_t *target)
                    musicol_ms());
         return false;
     }
-    rt_kprintf("[musicol] redirect target host=%s port=%u ms=%lu\n", target->host,
-               (unsigned)target->port, musicol_ms());
     return true;
 }

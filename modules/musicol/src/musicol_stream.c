@@ -23,7 +23,6 @@ bool stream_header(void *user, const char *name, const char *value)
             length = length * 10u + (uint32_t)(*p - '0');
         }
         stream->content_length = length;
-        rt_kprintf("[musicol] header length=%u ms=%lu\n", (unsigned)length, musicol_ms());
     }
     return true;
 }
@@ -42,8 +41,6 @@ epd_http_stream_action_t stream_body(void *user, const unsigned char *data,
     if (!stream->first_tick)
     {
         stream->first_tick = rt_tick_get();
-        rt_kprintf("[musicol] body first size=%u status=%d ms=%lu\n", (unsigned)size,
-                   stream->response->status, musicol_ms());
     }
     if (musicol_cancelled()) return EPD_HTTP_STREAM_CANCEL;
     if (stream->response->status != (stream->resuming ? 206 : 200))

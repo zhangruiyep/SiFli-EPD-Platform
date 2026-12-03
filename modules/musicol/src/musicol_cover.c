@@ -76,9 +76,6 @@ static uint8_t *cover_get(const char *host, const char *path, long *size)
         response.body = NULL;
         response.size = 0;
     }
-    rt_kprintf("[musicol] cover %s ok=%d status=%d bytes=%u stage=%s ms=%lu\n", host, ok,
-               response.status, (unsigned)(size && body ? *size : 0),
-               response.stage ? response.stage : "-", musicol_ms());
     epd_http_response_clear(&response);
     return body;
 }
@@ -197,6 +194,4 @@ void musicol_cover_load(musicol_track_t *track, const char *url)
     epd_app_free(input_memory);
     epd_app_free(body);
     if (!ok) track->cover_px = 0;
-    else rt_kprintf("[musicol] cover ready %ux%u -> %u ms=%lu\n", width, height, pixels,
-                    musicol_ms());
 }

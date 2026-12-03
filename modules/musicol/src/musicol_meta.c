@@ -63,7 +63,6 @@ char *musicol_https_get(const char *host, const char *path, int body_limit, long
         .cancelled = http_cancelled,
     };
     bool ok = epd_http_perform(&request, &response);
-    size_t received = response.size;
     char *body = NULL;
     if (ok && response.status == 200 && response.body && response.size > 0 &&
         !memchr(response.body, '\0', response.size))
@@ -74,9 +73,11 @@ char *musicol_https_get(const char *host, const char *path, int body_limit, long
         response.body = NULL;
         response.size = 0;
     }
-    rt_kprintf("[musicol] get %s%s ok=%d status=%d bytes=%u stage=%s ms=%lu\n", host, path,
-               ok, response.status, (unsigned)received, response.stage ? response.stage : "-",
-               musicol_ms());
+    if (!ok || response.status != 200)
+    {
+        rt_kprintf("[musicol] get failed %s%s ok=%d status=%d stage=%s ms=%lu\n", host, path,
+                   ok, response.status, response.stage ? response.stage : "-", musicol_ms());
+    }
     epd_http_response_clear(&response);
     return body;
 }
@@ -306,10 +307,6 @@ musicol_track_t *musicol_track_load(const char *song_id, unsigned cover_px)
 
     if (picture[0]) musicol_cover_load(track, picture);
 
-    rt_kprintf("[musicol] track \"%s\" \"%s\" album=\"%s\" dur=%ums lyric=%u cover=%u ms=%lu\n",
-               track->title, track->artist, track->album, (unsigned)track->duration_ms,
-               (unsigned)track->lyric_count, (unsigned)track->cover_px, musicol_ms());
-
     /* 两槽轮换：被覆盖的槽是上上首歌的数据，UI 早已切走，可以安全释放。 */
     musicol_track_t *old = slots[slot];
     slots[slot] = track;
@@ -416,8 +413,5 @@ const musicol_playlist_t *musicol_playlist_load(void)
     }
     s_playlist = playlist;
     s_playlist_status = MUSICOL_PLAYLIST_READY;
-    rt_kprintf("[musicol] playlist \"%s\" songs=%d first=\"%s\" ms=%lu\n",
-               playlist->name[0] ? playlist->name : "-", playlist->count,
-               playlist->songs[0].title, musicol_ms());
     return playlist;
 }
