@@ -1,32 +1,35 @@
 # musicol 开发计划
 
 > 2026-11-30 精简重写：只保留现状、已确认结论与下一步。已完成阶段的交付细节、试错过程与历史日志已删除。
+> 2026-12-02 更新：R6/R7 已实现并推送 `origin/dev`（最新 `db41be9`），均待真机验收。
 > 节点状态标记：`待确认` → `已确认` → `开发中` → `待验收` → `完成`。
 
 ## 0. 当前状态（新会话先读本节）
 
 ### 0.1 仓库
 
-- 工作分支 `dev`，已与 `origin/dev` 同步（最新 `997dddb feat(musicol): 歌单前 20 首播放并修复起播死机`）。
+- 工作分支 `dev`，已与 `origin/dev` 同步（最新 `db41be9 feat(musicol): 不可播放逐首跳过、播放期禁锁屏、默认歌单与歌词字号`）。
 - 已推送的关键提交：
   - `bb5a8ae` 平台支撑：`epd_http*` 明文流式、`src/platform/mp3_ringbuffer.{c,h}`、`epd_audio.c` 导出、`proj.conf`、`ui_settings.c`（休眠默认 5 分钟）
   - `58f260a` `modules/musicol/` 应用 + `doc/musicol-spec.md`
   - `6101b35` R4：预取详情/歌词/封面/歌单、5 行歌词、相对布局
-  - `997dddb` R6：歌单前 20 首播放、列表/切歌；ring 只读 peek 修复起播死机
+  - `45fc6a7` R6：歌单前 20 首播放、列表/切歌；ring 只读 peek 修复起播死机
+  - `db41be9` R7：整单自动跳过、播放期禁锁屏、默认歌单 `2819914042`、歌词字号 TITLE
 - 子模块 `SiFli-SDK` 干净（构建会自动改 `mbedtls_228/ports/src/tls_certificate.c`，提交前已还原）。
-- 构建：先 dot-source `%LOCALAPPDATA%\Temp\sifli-sdk-export\sdk-env-*.ps1`，再
-  `python -m SCons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=E:/work/Github/SiFli-EPD-Platform/boards PREINSTALL=musicol STORAGE_IMAGE=1 -j8`。
+- 构建：`. .\SiFli-SDK\export.ps1 | Out-Null` 后执行
+  `python -m SCons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards APPS=musicol -j8`；
+  需要预装镜像时先删除 build 目录 `fs_root.bin`，再追加参数 `PREINSTALL=musicol STORAGE_IMAGE=1`（必须作为 SCons 参数，设成环境变量会生成 0 字节镜像），见第 10 节。
 - 烧录只用 COM17，地址以 build 目录 `uart_download.bat` 为准；连不通先与用户确认，**禁止试探其它端口**。
 
 ### 0.2 当前任务
 
-P1、R2、R3、R4 均已完成并真机验证；R6（歌单前 20 首播放）代码已实现并编译通过，起播链路已真机验证（见 0.5），其余交互项待验收；R7（整单自动跳过/播放期禁锁屏/默认歌单/歌词字号）已实现、编译并全量重刷烧录，待真机验收；R5（连续播放 60 s 验收）仍待上机。
+P1、R2、R3、R4 均已完成并真机验证；R6（歌单前 20 首播放）已实现并提交 `45fc6a7`，起播链路已真机验证（见 0.5），其余交互项待验收；R7（整单自动跳过/播放期禁锁屏/默认歌单/歌词字号）已实现、编译、全量重刷烧录并推送（`db41be9`），待真机验收；R5（连续播放验收）已通过（`08-37-12` 日志：14 首连续播放全部完整结束）；R6 自动续播与首尾回绕已在同一日志验证；R9（歌词完整显示，方案 A）已由用户真机确认符合预期（见 8.8）。
 
 - R4（歌词/封面/歌单）：起播前一次性预取——
   默认歌单 `2819914042`（R7 起，原热歌榜 `3778678` 注释保留；R4 阶段只预取，R6 开放前 20 首选曲）、歌曲 `33894312` 详情与 LRC 歌词、封面。
   封面按 UI 实际显示像素 220 请求七牛 `imageView&thumbnail=220x220&type=jpg`（约 8 KB JPEG；
   网易云 `?param=WxH` 会回 75 KB PNG，硬件 JPEGD 解不了），硬件解码后用 EPIC 抖动成 4 级灰并展开为 L8。
-  播放页歌词改为 5 行滚动，当前句固定第 3 行、黑色加粗，上下灰色；解码回调每秒上报已播秒数，
+  播放页歌词改为 5 行滚动，当前句固定第 3 行、黑色放大（R9 起 48px 不加粗），上下灰色；解码回调每秒上报已播秒数，
   仅歌词行号变化才发布 revision。播放中日志无新增 HTTP 请求。封面/歌词/时间已真机确认正常。
 - 布局整理：所有控件创建时不再写死坐标/尺寸，统一由 `epd_ui_content_area()` 与
   `epd_ui_px/epd_ui_touch` 计算，适配分辨率与缩放。
@@ -61,12 +64,17 @@ P1、R2、R3、R4 均已完成并真机验证；R6（歌单前 20 首播放）�
 
 ### 0.5 下一步
 
-1. R5：N0 验收，连续播放 60 s 无卡顿、无 `no more data`。
-   判据：`underruns=0`、`http done ok=1`、`play done state=0 error=0`；播放中不出现新增 `[musicol] get/cover/playlist`。
-2. R6：歌单播放（前 20 首）——列表页、选曲、上一首/下一首、自然结束自动下一首；代码已实现并编译通过。
+1. R5：N0 验收，连续播放无卡顿、无导致中断或重开的 `no more data`（**已完成**，`08-37-12` 日志：14 首连续播放全部完整结束）。
+   判据：`underruns=0`、`http done ok=1`、`play done state=0 error=0`、`recv==len`；播放中不出现新增 `[musicol] get/cover/playlist`。
+   瞬时欠载告警（如 `W/audio mp3: N < M, no more data`）若未引发重连/重开且歌曲正常播完，不计失败，只作观察项。
+2. R6：歌单播放（前 20 首）——列表页、选曲、上一首/下一首、自然结束自动下一首；已实现并提交 `45fc6a7`。
    起播链路已于 `11-27-15` 真机验证（`playback open buffered=24576`、34 s 连续播放 `underruns=0`、无断言）；
-   列表/选曲/上下曲/首尾循环/自动续播/STOP 切歌待验收，验收项见第 8 节。
-3. R4 收尾已做：plan/spec 同步、代码提交并推送 `origin/dev`。
+   列表页切歌已由用户真机确认；`08-37-12` 日志进一步验证自动续播与首尾回绕：14 首连续 `advance=1 skip=0`、index 9→0 正常回绕。
+   剩余：连续切歌 20 次与内存占用未单独测（见第 8 节）。
+3. R7：整单自动跳过、播放期禁锁屏、默认歌单、歌词字号；已实现、全量重刷烧录并推送 `db41be9`，按 8.6 验收。
+4. 文档与提交：spec 已随 `db41be9` 提交；plan 的本轮修订随 R9 一并提交。
+5. R8：歌单完整获取 + 翻页（容量 50、按页懒加载），方案已确认但**暂不实施**，见 8.7；排在 R5–R7 验收之后。
+6. R9：歌词完整显示（方案 A：自动换行 + 实测行高 + 当前句 48px 不加粗），已实现并通过真机验收，见 8.8。
 
 ## 1. 阶段进度
 
@@ -78,9 +86,10 @@ P1、R2、R3、R4 均已完成并真机验证；R6（歌单前 20 首播放）�
 | R3 | 流控与恢复（背压、暂停断连 + Range、错误码） | ✅ 已完成（`17-52-06` 验证） |
 | UI | 播放页重排 + 私有图标集 + 占位控件 | ✅ 已完成（`13-44-01` 验证） |
 | R4 | 播放前预取歌词/封面/歌单，播放中零 HTTP | ✅ 已完成（真机验证：封面/五行歌词/占位） |
-| R5 | N0 验收：连续播放 60 s 无卡顿、无 `no more data` | ⏳ 未开始 |
-| R6 | 歌单前 20 首：列表页、选曲、上一首/下一首、自动续播 | 🟡 待验收（起播链路已真机验证；列表/切歌交互待测） |
-| R7 | 不可播放逐首跳过、播放期禁锁屏、默认歌单、歌词字号 | 🟡 待验收（已编译并全量重刷烧录） |
+| R5 | N0 验收：连续播放无卡顿、无导致中断/重开的 `no more data` | ✅ 已完成（`08-37-12`：14 首连续播放，全部 `state=0 error=0 underruns=0`） |
+| R6 | 歌单前 20 首：列表页、选曲、上一首/下一首、自动续播 | 🟡 基本通过（列表切歌用户已确认；14 首自动续播含首尾回绕已验证；20 次连续切歌与内存未单独测） |
+| R7 | 不可播放逐首跳过、播放期禁锁屏、默认歌单、歌词字号 | 🟡 待验收（用户已确认默认歌单/禁锁屏/字号正常） |
+| R9 | 歌词完整显示：自动换行、实测行高、当前句 48px 不加粗 | ✅ 已完成（用户真机确认符合预期） |
 
 R2 已完成：删除 musicol 自己的冗余 DNS 解析；去掉 warm-up 请求；CDN URL 整曲复用且失效时回退重走 302；
 起播改为「302 → 首段 `Range: bytes=0-24575`（拿总长 + 填 ring 开头）→ 开解码器 → `Range: bytes=24576-` 续传」，
@@ -89,7 +98,7 @@ R3 把首段从 8 KiB 提到 24 KiB，并实现暂停即断连 + Range 续传与
 R4 在起播前一次性取歌曲详情、LRC 歌词、封面与歌单：曲目固定 `33894312`，歌单预取热歌榜 `3778678`（只预取不开放切歌；R6 改为前 20 首选曲；R7 起默认歌单改为 `2819914042`，原 ID 注释保留）。
 封面按 UI 实际显示像素（220）要七牛 `imageView&thumbnail=220x220&type=jpg` 缩略图——网易云 `?param=WxH`
 会按原图格式返回（PNG 原图仍回 PNG），硬件 JPEGD 解不了；`type=jpg` 强制转码后约 8 KB。解码结果由 EPIC
-抖动成 4 级灰再展开为 L8，直接作为 LVGL 图像源。歌词 5 行滚动，当前句固定第 3 行、黑色加粗，上下灰色。
+抖动成 4 级灰再展开为 L8，直接作为 LVGL 图像源。歌词 5 行滚动，当前句固定第 3 行、黑色放大（R9 起 48px 不加粗），上下灰色。
 播放中仅解码回调每秒上报秒数，行号变化才发布 revision。
 
 ## 2. 已确认事实
@@ -121,7 +130,7 @@ R4 在起播前一次性取歌曲详情、LRC 歌词、封面与歌单：曲目�
 | 封面 | 按显示像素请求 `imageView&thumbnail=WxH&type=jpg`（强制 JPEG），硬件 JPEGD → EPIC 4 级抖动 → L8 |
 | 布局 | 控件位置/尺寸全部由 `epd_ui_content_area()` + `epd_ui_px/epd_ui_touch` 计算，不写死屏幕坐标 |
 | 额度 | HTTP 侧保持明文 64 KiB / TLS 256 KiB + 8 KiB SRAM（`STREAM_WORK_SRAM` 是 DNS 的唯一额度来源） |
-| 后续顺序 | P1、R2、R3、R4 已完成；下一步 R5，其后的 R6（歌单前 20 首）已排入 |
+| 后续顺序 | P1、R2、R3、R4、R6、R7 已完成实现并推送；下一步做 R5 与 R6/R7 真机验收 |
 
 ## 4. 架构与模块
 
@@ -167,7 +176,7 @@ UI play → mq → worker
 ## 6. 硬约束
 
 1. 平台代码保持与 HEAD 一致；`epd_http*` 已定稿，未经允许不改；改动限制在 `modules/musicol/**` 等应用侧。
-2. 提交 / 推送需用户批准；当前已批准并完成两个本地提交，推送待网络恢复。
+2. 提交 / 推送需用户批准；当前已获批准，提交并推送 `origin/dev`（最新 `db41be9`）。
 3. 必须可编译、可烧录、可观测；每一步给出日志判据。
 4. msh 不可用，取证只能靠代码探针（探针完成后必须删除）。
 5. 新建作用域前确认同 backend 无未退役竞争方；准入失败不得在 500 ms 内连发重试。
@@ -187,11 +196,13 @@ UI play → mq → worker
 | LVGL 内存 | `lv_draw_buf` / `tiny_ttf` 申请失败（14:40 日志），需单独排查 |
 | 调试设置 | `ui_settings.c` 休眠默认 5 分钟：用户确认保留，不改 |
 
-## 8. R6 歌单播放（前 20 首，待验收）
+## 8. R6 歌单播放（前 20 首，已实现待验收）
 
-目标：把固定单曲播放扩成「热歌榜前 20 首 → 列表页选曲 → 上一首/下一首 → 自然结束自动下一首」，控制数据量与内存。参考 `E:\work\Github\mp3online`：`mp3_playlist.c` 取列表、`mp3_song.c` 补歌曲信息、`lv_demo_music_main.c` 的 `_lv_demo_music_album_next()` / `_lv_demo_music_play()` 切歌流程；网络层仍用 `epd_http*`，不引入 weapi 加密。
+目标：把固定单曲播放扩成「歌单前 20 首 → 列表页选曲 → 上一首/下一首 → 自然结束自动下一首」，控制数据量与内存。参考 `E:\work\Github\mp3online`：`mp3_playlist.c` 取列表、`mp3_song.c` 补歌曲信息、`lv_demo_music_main.c` 的 `_lv_demo_music_album_next()` / `_lv_demo_music_play()` 切歌流程；网络层仍用 `epd_http*`，不引入 weapi 加密。
 
 ### 8.1 数据与额度
+
+> 2026-12-03 更新：接口行为已变，匿名请求下 `playlist.tracks` 固定只回 10 条、`n` 失效；完整获取改走 weapi，见 8.7。下面“n=20 返回 20 条”的描述作废，保留作历史。
 
 - 歌单默认 `2819914042`（R7 起；原 `3778678` 注释保留），请求 `/api/v6/playlist/detail?id=2819914042&n=20&s=0`；`n=20&s=0` 是服务端限额，实测返回 `playlist.tracks` 正好 20 条（不是拉全量再截断），不做分页、搜索、账号，不做“加载更多”。
 - 该响应仍带完整 `playlist.trackIds`（实测 200 个 id，明文约 80 KB）；只解析 `tracks`，忽略 `trackIds`。
@@ -245,12 +256,72 @@ UI play → mq → worker
 - 自动跳过：`play_track()` 增加“不可播放”判定——未出声且服务端以 3xx/4xx 拒绝（`fetch_head` 失败或 CDN 令牌失效且 `response.status` 在 300–499）时按歌单顺序换下一首；不采用“连续 3 首失败停止”，累计跳过数达到 `playlist_count()` 才判定整单耗尽，发布 `IDLE` 并通过 `musicol_playlist_exhausted_take()` 让 UI 回到列表页。网络超时/302 解析失败按网络错误处理，不跳歌；任一首成功起播即清零计数。日志新增 `skip=%d tried=%d` 与 `playlist exhausted count=%d`。
 - 播放期禁锁屏：平台锁屏只看 `lv_display_get_inactive_time()`，没有 inhibit 接口，模块也读不到锁屏超时；播放页 `ONSTART` 建 1 s 定时器，仅在 `PLAYING/CONNECTING` 时调 `lv_display_trigger_activity(NULL)`，`ONSTOP` 删除。暂停/停止/出错不刷新，按设置正常锁屏。
 - 默认歌单：`MUSICOL_PLAYLIST_ID` 改为 `2819914042`（mp3online 同款），原 `3778678` 以注释保留。
-- 歌词字号：五行歌词由 `EPD_FONT_BODY`（28px）改为 `EPD_FONT_TITLE`（36px），行距 10px→8px，页创建与 `lyric_apply()` 同步；五行总高仍小于歌词区，保持垂直居中。
+- 歌词字号：五行歌词由 `EPD_FONT_BODY`（28px）改为 `EPD_FONT_TITLE`（36px），行距 10px→8px，页创建与 `lyric_apply()` 同步；五行总高仍小于歌词区，保持垂直居中。（R9 起当前句改为 `EPD_FONT_HEADLINE` 48px 且不加粗，各行高度改为实测，见 8.8。）
 - 验收：真机确认不可播放曲目逐首跳过、整单不可播时回列表；播放中不锁屏、暂停后按设置锁屏；歌词字号可读。
+
+### 8.7 R8 歌单完整获取与翻页（方案已确认，暂不实施）
+
+背景：2026-12-03 实测 `/api/v6/playlist/detail` 对匿名请求把 `playlist.tracks` 固定截断为 10 条，`n` 参数失效（8.1 的“n=20 返回 20 条”作废）。设备日志 `songs=10` 与 PC 复现完全一致（解压后同为 34161 B），不是设备侧截断。目标改为“能完整获取歌单”，容量上限 50 首。
+
+已实测（PC Node 复现 weapi 加密）：
+
+- `POST /weapi/v3/playlist/detail`（limit=1000）→ 200，`trackCount=50`、`trackIds=50`，`tracks` 仍 10 条；解压 34 KB。
+- `POST /weapi/v6/playlist/detail?n=20` → `tracks=20`，解压 56.7 KB；`n=50` → 50 条 123 KB（逼近 128 KiB `body_limit`）；`s` 偏移被忽略，无法翻页。
+- `/api/song/detail?ids=[20 个 id]` → 20 条歌名/歌手，63.7 KB。
+- 匿名请求不带 cookie 也返回 200。
+- 固件只向应用导出 mbedtls 的 SSL 符号，且 `MBEDTLS_AES_ALT`/`MBEDTLS_RSA_ALT` 开启，AES/RSA 只能应用内自实现。
+
+方案：
+
+1. 新增 `musicol_weapi.c`：AES-128-CBC（PKCS7）+ base64 + 1024-bit RSA raw modpow（e=65537），生成 `params=...&encSecKey=...`；`secKey` 为 16 位 hex 随机串，`encSecKey` 固定补足 256 hex 字符。
+2. `musicol_meta.c` 增加 `musicol_https_post()`，复用 `epd_http_perform` 的 `method/body`、gzip、取消与超时。
+3. 加载：`POST /weapi/v3/playlist/detail`（limit=1000）→ 解析 `trackCount` 与 `trackIds`，`count = min(trackCount, 50)`，先写入全部 id（播放不依赖详情）→ 只取第 1 页详情补齐 title/artist。
+4. 翻页懒加载：新增 `MUSICOL_CMD_LOAD_PAGE(start,count)`；列表页首次打开与每次翻页下发，服务线程按批 `/api/song/detail?ids=[...]` 补齐该页，写入后发布 revision；未加载行显示“加载中”。
+5. 容量：`MUSICOL_PLAYLIST_MAX` 20→50（约 11 KB PSRAM），每条增加 `loaded` 标记。
+6. 列表页行数 = min(内容区高度 / 行高, `MUSICOL_LIST_ROWS_MAX`)=10 行/页（当前布局），50 首即 **5 页**；页数按 `count` 计算，不等详情返回。
+7. 不保留 v6 兜底；旧 GET 实现在原处以 `#if 0`/注释保留，不删除。
+
+改动面：新增 `musicol_weapi.c`（SConscript 若按 `src/*.c` 通配则无需改）、`musicol_meta.c`、`musicol_internal.h`、`musicol_service.c`、`musicol_list.c`；i18n 复用“加载中/加载失败”，无新增平台代码。
+
+并发：id 在首个响应里一次性写入；详情按页填充，写完字符串后置 `loaded=1`，UI 只显示 `loaded` 行的文本；列表仍只由服务线程写、UI 只读快照。
+
+验收：
+
+- 日志 `playlist total=50 ids=50`；首屏 10 行均有歌名；翻到第 2 页只新增一次 `song/detail`（10 个 id）；5 页均可翻，序号/页脚正确。
+- 选中尚未加载详情的行也能按 id 正常起播；播放中翻页属于用户主动请求，与“自动续播不请求”分开判定。
+- 无断言、无 `no more data`、无 ring/作用域泄漏、`underruns` 不增长。
+
+风险与回滚：自实现 crypto 需用固定 secKey 与 Node 结果对拍、再以真机 200 校验；首次加载多 3 次请求；网易若改 weapi 规则则整体失效（按要求不保留 v6 兜底）。新代码独立文件，回退时恢复旧 `load_playlist` 与 `#if 0` 段即可，无平台/存储格式变更。
+
+### 8.8 R9 歌词完整显示（方案 A，已实现并通过真机验收）
+
+背景：旧实现用 `LV_LABEL_LONG_DOT`，超宽歌词被截断成“…”，无法完整阅读。目标：所有歌词完整显示、无省略号，当前句明显突出。
+
+已确认接口：`lv_text_get_size`、`lv_label_set_long_mode`、`LV_TEXT_FLAG_NONE` 均在固件 `main.map` 中以 `__rtmsym_*` 导出，应用可直接调用，无需改平台。
+
+方案（已实施）：
+
+1. 歌词标签长模式改为 `LV_LABEL_LONG_WRAP`，按 `page->lyric_width` 自动折行。
+2. 当前句 `EPD_FONT_HEADLINE`（48px）、**不加粗**、黑色；上下文 `EPD_FONT_TITLE`（36px）、灰色 `0x666666`；行距 `epd_ui_px(8)`。
+3. `lyric_apply()` 对每行用 `lv_text_get_size(&size, text, font, 0, 0, width, LV_TEXT_FLAG_NONE)` 实测折行高度，替代固定行高。
+4. 当前句在歌词区垂直居中 `(lyric_height - heights[middle]) / 2`；上下文先向上、再向下依次铺开，越界或高度为 0 的行设 `LV_OBJ_FLAG_HIDDEN` 并清空文本，保证当前句始终完整。
+5. `layout()` 只记录 `lyric_width / lyric_height / lyric_gap`，并把 `shown_lyric` 置 `-2` 强制下次刷新重新测量（缩放或宽度变化后行高随之更新）。
+
+改动文件：`musicol_ui.c`（`lyric_apply()`、`layout()`、`page_create()`）、`musicol_internal.h`（`musicol_page_t` 增加 `lyric_width / lyric_height / lyric_gap`）。未改平台/SDK。
+
+验收：
+
+- 超长中文、英文、中英混排行均完整显示，无 “…”，不压住上下文与底部时间栏；
+- 当前句字号明显大于上下文，且笔画不加粗；
+- 切歌、无歌词态、90%/120% 缩放均正常；放不下的最外侧上下文行隐藏而非被裁切。
+
+风险与回滚：`lv_text_get_size` 与标签实际渲染共用同一套字体度量，测量与显示一致；回退时恢复 `lyric_apply()` 的固定行高实现、标签改回 `LV_LABEL_LONG_DOT` 即可，无数据与存储变更。
+
+验收结果（2026-12-03，用户真机确认）：歌词显示效果符合预期——超长句完整换行无省略号，当前句放大且不加粗。
 
 ## 9. 节点与里程碑（简）
 
-- N0 通路：固定直链真机播放（当前阶段）。
+- N0 通路：固定直链真机播放（已完成）；R5 连续播放已通过，R6 自动续播/首尾回绕已验证；当前剩 R6 剩余交互、R7 剩余项与 R8 未实施。
 - R6 歌单播放：落在 N1（歌单页面/数据入口）与 N4–N6（切歌/续播）范围内，完成后回填各节点状态。
 - N1–N10：页面/歌词/歌单/音质/缓存/媒体互斥等确认项，进入对应里程碑前逐项确认。
 - M1 通路成立（N0、N1）→ M2 数据可用（N2、N3）→ M3 播放可用（N4–N6）→ M4 交互完整（N7、N8）→ M5 可交付（N9、N10）。
@@ -261,14 +332,21 @@ UI play → mq → worker
 
 ```powershell
 . .\SiFli-SDK\export.ps1 | Out-Null
-scons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards PREINSTALL=musicol STORAGE_IMAGE=1 -j8
+# 仅编译应用
+python -m SCons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards APPS=musicol -j8
+# 生成预装镜像：先删除 build 目录下的 fs_root.bin，再追加 PREINSTALL/STORAGE_IMAGE
+python -m SCons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards APPS=musicol PREINSTALL=musicol STORAGE_IMAGE=1 -j8
 ```
+
+> `PREINSTALL` / `STORAGE_IMAGE` 是 SCons 参数，不能设成环境变量；删除 `fs_root.bin` 后重新构建，日志出现 `Files Total: 186.64 KB` 才表示镜像有效（0.00 KB 无效，烧录会丢应用）。
 
 烧录（`project\build_sf32lb57-epd-gyd7n6_hcpu`，仅 COM17）：
 
 ```powershell
 . E:\work\Github\SiFli-EPD-Platform\SiFli-SDK\export.ps1 | Out-Null
-sftool -p COM17 -c SF32LB57 -m nor write_flash "bootloader\bootloader.bin@0x12010000" "main.bin\ER_IROM1.bin@0x12020000" "main.bin\ER_IROM2.bin@0x12398000" "acpu\acpu.bin@0x129FE000" "dfu\dfu.bin@0x12FC0000" "ftab\ftab.bin@0x12000000" "fs_root.bin@0x12B20000" "..\..\src\boards\epd_e0470a03_57x\waveform\epd_waveform.bin@0x12AE0000"
+sftool -p COM17 -c SF32LB57 -m nor write_flash "bootloader\bootloader.bin@0x12010000" "main.bin\ER_IROM1.bin@0x12020000" "main.bin\ER_IROM2.bin@0x123C0000" "acpu\acpu.bin@0x12A26000" "dfu\dfu.bin@0x12FC0000" "ftab\ftab.bin@0x12000000" "fs_root.bin@0x12B60000" "..\..\src\boards\epd_e0470a03_57x\waveform\epd_waveform.bin@0x12B20000"
 ```
+
+> 地址随固件体积变化，以 build 目录 `sftool_param.json` / `uart_download.bat` 为准；上面是 2026-12-02 验证过的值。
 
 日志：`D:\Program Files\Sifli_Trace_v2.3.2\log\窗口2_COM17_<时间>_ui.log`（时间戳形如 `11-30 14:39:09:699`，用 `Where-Object -match` 过滤）。

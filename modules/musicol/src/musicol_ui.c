@@ -107,20 +107,17 @@ static void layout(musicol_page_t *page)
     int bar_y = row_y - gap - bar_height;
     int times_y = bar_y - epd_ui_px(8) - line;
 
-    /* 中间：歌词区，五行垂直居中排布，当前句固定在第 3 行。 */
+    /* 中间：歌词区。行高由 lyric_apply() 按实测文本高度动态排布，
+     * 这里只记录容器尺寸供其使用。 */
     int lyrics_height = LV_MAX(0, times_y - gap - y);
     lv_obj_set_pos(page->lyrics, area.x1, y);
     lv_obj_set_size(page->lyrics, width, lyrics_height);
-    int lyric_row = lv_font_get_line_height(epd_app_font_role(EPD_FONT_TITLE)) +
-                    epd_ui_px(8);
     /* 子对象坐标相对歌词容器，不要再叠加 area.y1。 */
-    int lyric_top = (lyrics_height - lyric_row * MUSICOL_LYRIC_ROWS) / 2;
-    if (lyric_top < 0) lyric_top = 0;
-    for (int i = 0; i < MUSICOL_LYRIC_ROWS; ++i)
-    {
-        lv_obj_set_pos(page->lyric_lines[i], gap, lyric_top + i * lyric_row);
-        lv_obj_set_size(page->lyric_lines[i], width - gap * 2, lyric_row);
-    }
+    page->lyric_width = width - gap * 2;
+    page->lyric_gap = gap;
+    page->lyric_height = lyrics_height;
+    /* 字号或宽度可能变化，让下一次刷新重新排布歌词。 */
+    page->shown_lyric = -2;
 
     lv_obj_set_pos(page->elapsed, area.x1, times_y);
     lv_obj_set_size(page->elapsed, width / 2, line);
@@ -228,7 +225,9 @@ static void cover_apply(musicol_page_t *page, const musicol_track_t *track)
     lv_obj_center(page->cover_icon);
 }
 
-/* 五行滚动歌词：当前句固定在第 3 行，黑色加粗；上下文用灰色。
+/* 滚动歌词：当前句固定在中间行，用 HEADLINE 放大显示；上下文用 TITLE 灰色。
+ * 超长句按宽度自动折行，行高取实测文本高度；当前句在歌词区垂直居中，
+ * 上下文按剩余空间上下铺开，放不下的外侧行隐藏，保证当前句始终完整。
  * 只在行变化时写入，五行文本一次换完，不会逐秒刷新。 */
 static void lyric_apply(musicol_page_t *page, const musicol_snapshot_t *snapshot)
 {
@@ -238,13 +237,16 @@ static void lyric_apply(musicol_page_t *page, const musicol_snapshot_t *snapshot
         center = snapshot->lyric_line < 0 ? 0 : snapshot->lyric_line;
 
     const lv_font_t *normal = epd_app_font_role(EPD_FONT_TITLE);
-    const lv_font_t *current_font = epd_app_font_style(EPD_FONT_TITLE, EPD_FONT_STYLE_BOLD);
+    const lv_font_t *current_font = epd_app_font_role(EPD_FONT_HEADLINE);
     const int middle = MUSICOL_LYRIC_ROWS / 2;
+    const int width = page->lyric_width;
+    const int gap = epd_ui_px(8);
+
+    const char *texts[MUSICOL_LYRIC_ROWS] = {0};
+    int heights[MUSICOL_LYRIC_ROWS] = {0};
     for (int i = 0; i < MUSICOL_LYRIC_ROWS; ++i)
     {
-        lv_obj_t *label = page->lyric_lines[i];
         const char *text = "";
-        bool current = false;
         if (center < 0)
         {
             if (i == middle) text = epd_get_str(musicol_no_lyrics);
@@ -252,16 +254,63 @@ static void lyric_apply(musicol_page_t *page, const musicol_snapshot_t *snapshot
         else
         {
             int index = center + i - middle;
-            if (index >= 0 && index < track->lyric_count)
-            {
-                text = track->lyric[index].text;
-                current = index == center;
-            }
+            if (index >= 0 && index < track->lyric_count) text = track->lyric[index].text;
         }
-        epd_app_text(label, text);
-        lv_obj_set_style_text_font(label, current ? current_font : normal, 0);
-        lv_obj_set_style_text_color(label, current ? lv_color_black() : lv_color_hex(0x666666),
-                                    0);
+        texts[i] = text;
+        if (text[0] && width > 0)
+        {
+            lv_point_t size;
+            lv_text_get_size(&size, text, i == middle ? current_font : normal, 0, 0, width,
+                             LV_TEXT_FLAG_NONE);
+            heights[i] = size.y;
+        }
+    }
+
+    /* 当前句垂直居中；先向上铺上下文，再向下铺，超出歌词区的行隐藏。 */
+    int positions[MUSICOL_LYRIC_ROWS] = {0};
+    bool visible[MUSICOL_LYRIC_ROWS] = {false};
+    int cursor = (page->lyric_height - heights[middle]) / 2;
+    if (cursor < 0) cursor = 0;
+    positions[middle] = cursor;
+    visible[middle] = heights[middle] > 0;
+    cursor -= gap;
+    for (int i = middle - 1; i >= 0; --i)
+    {
+        int top = cursor - heights[i];
+        if (heights[i] > 0 && top >= 0)
+        {
+            positions[i] = top;
+            visible[i] = true;
+            cursor = top - gap;
+        }
+    }
+    cursor = positions[middle] + heights[middle] + gap;
+    for (int i = middle + 1; i < MUSICOL_LYRIC_ROWS; ++i)
+    {
+        if (heights[i] > 0 && cursor + heights[i] <= page->lyric_height)
+        {
+            positions[i] = cursor;
+            visible[i] = true;
+            cursor += heights[i] + gap;
+        }
+    }
+
+    for (int i = 0; i < MUSICOL_LYRIC_ROWS; ++i)
+    {
+        lv_obj_t *label = page->lyric_lines[i];
+        if (!visible[i])
+        {
+            epd_app_text(label, "");
+            lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_remove_flag(label, LV_OBJ_FLAG_HIDDEN);
+        epd_app_text(label, texts[i]);
+        lv_obj_set_style_text_font(label, i == middle ? current_font : normal, 0);
+        lv_obj_set_style_text_color(label,
+                                    i == middle ? lv_color_black() : lv_color_hex(0x666666), 0);
+        lv_obj_set_pos(label, page->lyric_gap, positions[i]);
+        lv_obj_set_size(label, width, heights[i]);
     }
 }
 
@@ -404,7 +453,7 @@ static void page_create(musicol_page_t *page)
     page->status = label_create(screen, 0, 0, 0, line, EPD_FONT_SMALL);
     lv_obj_set_style_text_align(page->status, LV_TEXT_ALIGN_CENTER, 0);
 
-    /* 歌词区：透明容器，五行文本由 layout() 定位，当前句加粗。 */
+    /* 歌词区：透明容器，五行文本由 lyric_apply() 动态定位，当前句放大显示。 */
     page->lyrics = epd_app_panel(screen, 0, 0, 0, 0);
     lv_obj_set_style_bg_opa(page->lyrics, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(page->lyrics, 0, 0);
@@ -412,7 +461,7 @@ static void page_create(musicol_page_t *page)
     {
         lv_obj_t *lyric = epd_app_label(page->lyrics, "", 0, 0, 0,
                                         epd_app_font_role(EPD_FONT_TITLE));
-        lv_label_set_long_mode(lyric, LV_LABEL_LONG_DOT);
+        lv_label_set_long_mode(lyric, LV_LABEL_LONG_WRAP);
         lv_obj_set_style_text_align(lyric, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_color(lyric, lv_color_hex(0x666666), 0);
         page->lyric_lines[i] = lyric;

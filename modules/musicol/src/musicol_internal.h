@@ -299,8 +299,10 @@ typedef struct
     lv_obj_t *screen, *back, *title;
     /* 顶部：封面与曲目信息。 */
     lv_obj_t *cover, *cover_icon, *track, *artist, *album, *status;
-    /* 中间：歌词区，MUSICOL_LYRIC_ROWS 行，当前句居中。 */
+    /* 中间：歌词区，MUSICOL_LYRIC_ROWS 行，当前句放大并垂直居中。
+     * 行高按文本实测高度动态排布，三个字段由 layout() 写入。 */
     lv_obj_t *lyrics, *lyric_lines[MUSICOL_LYRIC_ROWS];
+    int lyric_width, lyric_height, lyric_gap;
     /* 底部：只读进度、时间与五个控制按钮。 */
     lv_obj_t *elapsed, *duration, *progress;
     lv_obj_t *queue_button, *previous_button, *play_button, *play_icon;
