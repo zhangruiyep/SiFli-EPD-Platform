@@ -131,6 +131,8 @@ enum
     MUSICOL_CMD_RESUME,
     /* 列表页打开时补一次歌单加载；已加载时服务直接复用。 */
     MUSICOL_CMD_LOAD_PLAYLIST,
+    /* 进入播放页时预取歌单、曲目、歌词与封面并发布快照，但不启动取流。 */
+    MUSICOL_CMD_PREPARE,
 };
 
 /* 歌单加载状态；UI 只读，服务线程写。 */
@@ -315,6 +317,8 @@ typedef struct
     /* R4：已经画到界面上的曲目与歌词行，避免快照每变一次就全量重设。 */
     const musicol_track_t *shown_track;
     int shown_lyric;
+    /* 进入页面后已发出预取请求，等待服务发布结果：期间显示“正在获取”占位。 */
+    bool prepare_pending;
 } musicol_page_t;
 
 void root_message(gui_app_msg_type_t message, void *parameter);

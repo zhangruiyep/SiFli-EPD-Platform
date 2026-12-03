@@ -283,9 +283,9 @@ bool musicol_command(int command)
         s_skip_tried = 0;
         s_playlist_exhausted = false;
     }
-    else if (command == MUSICOL_CMD_LOAD_PLAYLIST && !s_busy)
+    else if ((command == MUSICOL_CMD_LOAD_PLAYLIST || command == MUSICOL_CMD_PREPARE) && !s_busy)
     {
-        /* 列表页重试只清停止位：不能顺带恢复暂停，也不能丢掉待处理的切歌。 */
+        /* 列表页重试与播放页预取只清停止位：不能顺带恢复暂停，也不能丢掉待处理的切歌。 */
         s_stop = false;
     }
     rt_hw_interrupt_enable(level);
@@ -673,6 +673,25 @@ static void run(epd_service_t *service)
                         s_working.song_index = s_index;
                     }
                     publish_now();
+                }
+            }
+            else if (command == MUSICOL_CMD_PREPARE && !s_busy)
+            {
+                /* 进入播放页先取歌单、曲目、歌词与封面并发布快照，状态保持空闲
+                 * 不取流。用户点播放时 play_track 复用同一份曲目信息，直接进入
+                 * 302 解析与首段请求，省掉起播前的元数据等待。 */
+                if (!s_stop)
+                {
+                    if (network_ready())
+                    {
+                        prefetch_metadata();
+                        rt_kprintf("[musicol] prepare index=%d ms=%lu\n", s_index, musicol_ms());
+                    }
+                    else
+                    {
+                        /* 无网络也要发布一次，界面才能把“正在获取”切成“暂无歌曲”。 */
+                        publish_now();
+                    }
                 }
             }
             continue;

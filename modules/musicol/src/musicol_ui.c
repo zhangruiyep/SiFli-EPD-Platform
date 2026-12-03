@@ -207,6 +207,21 @@ static void track_apply(musicol_page_t *page, const musicol_track_t *track)
     }
 }
 
+/* 曲目还没取到时的占位：空闲（预取结束仍无数据）提示点击播放重试，连接/播放
+ * 中仍显示加载提示。文本写入自带去重，可随每次刷新调用。 */
+static void track_pending_apply(musicol_page_t *page, const musicol_snapshot_t *snapshot)
+{
+    bool idle = snapshot->state == MUSICOL_IDLE || snapshot->state == MUSICOL_ERROR;
+    bool loading = page->prepare_pending || !idle;
+    /* epd_get_str() 的参数必须是字面 key，不能传表达式。 */
+    epd_app_text(page->track,
+                 loading ? epd_get_str(musicol_loading_track)
+                         : epd_get_str(musicol_no_track_retry));
+    epd_app_text(page->artist, "");
+    epd_app_text(page->album, "");
+    epd_app_text(page->duration, "--:--");
+}
+
 /* 有封面就换成解码好的 L8 图；没有就保留音乐图标占位。 */
 static void cover_apply(musicol_page_t *page, const musicol_track_t *track)
 {
@@ -249,7 +264,14 @@ static void lyric_apply(musicol_page_t *page, const musicol_snapshot_t *snapshot
         const char *text = "";
         if (center < 0)
         {
-            if (i == middle) text = epd_get_str(musicol_no_lyrics);
+            if (i == middle)
+            {
+                /* 曲目未取到：预取中或连接/播放中提示正在加载，预取结束仍无数据
+                 * （空闲）直接显示暂无歌词；曲目已有但确实没歌词也显示暂无歌词。 */
+                bool idle = snapshot->state == MUSICOL_IDLE || snapshot->state == MUSICOL_ERROR;
+                bool loading = page->prepare_pending || !idle;
+                text = (track || !loading) ? epd_get_str(musicol_no_lyrics)
+                                           : epd_get_str(musicol_loading_lyrics);            }
         }
         else
         {
@@ -324,6 +346,8 @@ static void content_apply(musicol_page_t *page, const musicol_snapshot_t *snapsh
         cover_apply(page, track);
         page->shown_lyric = -2; /* 让下面的歌词分支必定执行一次 */
     }
+    /* 无曲目时按状态切换“正在获取/暂无歌曲”，状态变化也要更新。 */
+    if (!track) track_pending_apply(page, snapshot);
     if (page->shown_lyric != snapshot->lyric_line)
     {
         page->shown_lyric = snapshot->lyric_line;
@@ -335,6 +359,8 @@ static void content_apply(musicol_page_t *page, const musicol_snapshot_t *snapsh
 static void status_update(musicol_page_t *page, const musicol_snapshot_t *snapshot)
 {
     if (page->shown_revision == snapshot->revision) return;
+    /* 服务已发布新快照：无论预取成功与否，“正在获取”占位都该落到结果。 */
+    page->prepare_pending = false;
     status_apply(page, snapshot);
     play_icon_update(page, snapshot);
     content_apply(page, snapshot, false);
@@ -357,11 +383,13 @@ static void localize(musicol_page_t *page)
         return;
     }
     bool updated = epd_app_text(page->title, epd_get_str(musicol_title));
-    updated &= epd_app_text(page->track, epd_get_str(musicol_track));
-    updated &= epd_app_text(page->artist, epd_get_str(musicol_artist_unknown));
-    updated &= epd_app_text(page->album, epd_get_str(musicol_album_unknown));
+    /* 先按“正在获取”占位；预取结果到达后由 content_apply() 覆盖为真实信息或
+     * “暂无歌曲，点击播放重试”。 */
+    updated &= epd_app_text(page->track, epd_get_str(musicol_loading_track));
+    updated &= epd_app_text(page->artist, "");
+    updated &= epd_app_text(page->album, "");
     updated &= epd_app_text(page->lyric_lines[MUSICOL_LYRIC_ROWS / 2],
-                            epd_get_str(musicol_no_lyrics));
+                            epd_get_str(musicol_loading_lyrics));
     updated &= epd_app_text(page->elapsed, "00:00");
     updated &= epd_app_text(page->duration, "--:--");
     status_apply(page, &snapshot);
@@ -517,9 +545,13 @@ static void page_message(gui_app_msg_type_t message)
         page->shown_revision = 0;
         page->shown_track = NULL;
         page->shown_lyric = -2;
+        page->prepare_pending = true;
         page->awake = lv_timer_create(awake_tick, MUSICOL_AWAKE_TIMER_MS, NULL);
         localize(page);
         s_page = page;
+        /* 进入页面先让服务预取歌单、曲目、歌词与封面并刷新界面，但不自动播放：
+         * 用户点播放时曲目信息已在本地，直接进入取流。 */
+        musicol_command(MUSICOL_CMD_PREPARE);
         /* 只订阅设置变化。EPD_SERVICE_UI_DISPLAY 在每帧面板刷新后发出，而本页
          * 内容由快照驱动，订阅它只会带来无意义的回调。 */
         epd_app_ui_listen(page->screen, EPD_SERVICE_UI_SETTINGS, changed, page);
