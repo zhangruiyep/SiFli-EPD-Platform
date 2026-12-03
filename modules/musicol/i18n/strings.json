@@ -27,6 +27,9 @@
     "musicol_next_page": {"zh_cn": "下一页", "en_us": "Next"},
     "musicol_loading": {"zh_cn": "加载中…", "en_us": "Loading..."},
     "musicol_load_failed": {"zh_cn": "加载失败，点击重试", "en_us": "Load failed, tap to retry"},
-    "musicol_empty_playlist": {"zh_cn": "歌单为空", "en_us": "Playlist is empty"}
+    "musicol_empty_playlist": {"zh_cn": "歌单为空", "en_us": "Playlist is empty"},
+    "musicol_playlist_id": {"zh_cn": "歌单 ID", "en_us": "Playlist ID"},
+    "musicol_playlist_id_hint": {"zh_cn": "输入歌单 ID", "en_us": "Enter playlist ID"},
+    "musicol_id_invalid": {"zh_cn": "歌单 ID 无效", "en_us": "Invalid playlist ID"}
   }
 }

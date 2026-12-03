@@ -1,6 +1,6 @@
 # musicol（在线音乐）设计说明
 
-- 状态：R0–R7、R9 已实现，其中 R6/R7 已按当前状态收尾（2026-12-03 起不再单独验收）；音量弹层、状态栏、进入页面预取已真机确认；R8（歌单完整获取 + 翻页）待实施。ABI 2 / 应用版本 10，`background: true`
+- 状态：R0–R9 已实现，其中 R6/R7 已按当前状态收尾（2026-12-03 起不再单独验收）；音量弹层、状态栏、进入页面预取、完整歌单分页与 ID 输入已真机确认。ABI 2 / 应用版本 10，`background: true`
 - 目标板：`sf32lb57-epd-gyd7n6_hcpu`（684 × 1216）
 - 代码：`modules/musicol/`；平台支撑：`modules/common/http/`、`src/platform/mp3_ringbuffer.*`、`src/platform/epd_audio.c`
 - 开发过程与排查记录：同目录 `musicol-development-plan.md`、`musicol-online-music-plan.md`
@@ -32,11 +32,11 @@
 | 暂停/继续 | 播放中点击置 `s_pause` 并由服务在块边界断连；暂停后再点清标志并按 `Range` 续传 |
 | 音量 | 点击最右按钮弹出垂直音量条（卡片 96×440，锚定按钮正上方，圆角矩形边框，10px 细轨道 + 18px 圆点，底部显示百分比），拖动实时 `epd_sound_set_volume(EPD_SOUND_MEDIA, v)`；点击卡片外或再次点按钮关闭；弹出后 5 秒无操作自动关闭，按压/拖动/点击卡片都会重新计时 |
 | 进入页面 | `ONSTART` 发 `MUSICOL_CMD_PREPARE` 预取当前曲目与歌单并刷新界面，不自动播放 |
-| 播放列表 | 打开歌单子页（默认歌单前 20 首）；播放页保留原快照，返回后按当前曲目刷新 |
+| 播放列表 | 打开歌单子页，按内容区高度分页展示完整歌单（上限 500 首）；播放页保留原快照，返回后按当前曲目刷新 |
 | 上一曲/下一曲 | 按当前下标 ±1 切歌，首尾循环；切歌失败保持当前曲目并报错，网络类错误不自动连跳 |
 | 自动跳过 | 从未出声且服务端以 3xx/4xx 拒绝的曲目按歌单顺序逐首换下一首，不做“连续 N 首”提前放弃；整张歌单都试过一遍后回到列表页。网络超时/302 解析失败不跳歌 |
 | 锁屏 | 播放/连接中每秒刷新 LVGL 活跃时间（`lv_display_trigger_activity`），锁屏超时不触发；暂停、停止、出错时停止刷新，按设置正常锁屏 |
-| 歌单列表子页 | 每页最多 10 行（按内容高度自适应），当前曲加粗并带播放图标；行点击选中播放并返回；底部「上一页/下一页」；加载中/加载失败（点击重试）/空列表各有提示 |
+| 歌单列表子页 | 顶部歌单 ID 输入框（数字键盘，确认后保存并重载；取消恢复当前 ID），中间每页最多 10 行（按内容高度自适应），当前曲加粗并带播放图标，行点击选中播放并返回；底部 WiFi 风格翻页条 `< 1 / N >`；加载中/加载失败（点击重试）/空歌单/歌单 ID 无效各有提示；翻页只换展示内容，不打断播放与自动续播 |
 | 离开页面 | `ONSTOP` 先关闭音量弹层（含定时器），再发 `MUSICOL_CMD_STOP` 停止播放并注销监听 |
 
 图标为 musicol 私有图集：`assets/controls/*.svg`（MingCute 3.0.2）+ `assets/generate_controls.cjs` 生成 `src/musicol_icons.c/.h`，按 `epd_ui_scale_percent()` 的 90/95/100/110/120 五档预生成 I4 位图，由 `musicol_icon(id, scale)` 取用；不复用 music 模块的私有符号，也不改平台图标清单。
@@ -53,12 +53,12 @@
 | `musicol_service.c` | 后台服务：命令队列、状态快照、网络等待、播放主循环、重试/续传 |
 | `musicol_stream.c` | 取流回调：响应头校验、取消、ring 写入与 pacing |
 | `musicol_http.c` | 请求构造：302 探测回调、音频流请求（含 Range） |
-| `musicol_meta.c` | 歌曲详情 / LRC 歌词 / 歌单预取与解析（cJSON 节点用 PSRAM 分配器） |
+| `musicol_meta.c` | 歌曲详情 / LRC 歌词 / 歌单元信息与分页请求解析（cJSON 节点用 PSRAM 分配器），分页 worker |
 | `musicol_cover.c` | 封面缩略图下载、硬件 JPEGD 解码、EPIC 4 级抖动并展开为 L8 |
 | `musicol_player.c` | 解码器：结束回调、`mp3ctrl_open_ringbuffer` + `mp3ctrl_play` |
 | `musicol_util.c` | 时钟、URL 解析、大小写不敏感比较、重定向解析 |
 | `musicol_ui.c` | 页面、布局、本地化、状态刷新、按钮事件 |
-| `musicol_list.c` | 歌单列表子页：分页、当前曲标记、选曲、加载/重试提示 |
+| `musicol_list.c` | 歌单列表子页：ID 输入与键盘、按页请求/渲染、翻页条、当前曲标记、选曲、加载/重试/无效提示 |
 
 线程：
 
@@ -159,6 +159,7 @@ scons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards 
 - R6 已实现并收尾：默认歌单前 20 首（`n=20&s=0` 服务端限额 + gzip）、歌单列表子页选曲、上一首/下一首（首尾循环）、自然结束自动下一首、按曲目动态生成播放 URL；歌单加载失败回退固定曲 `33894312`。起播链路与列表切歌已真机确认（`buffered=24576`、`underruns=0`、无断言），自动续播含首尾回绕由 `08-37-12` 日志验证；连续切歌 20 次与内存占用未做专项测试（2026-12-03 用户确认不再单独验收，后续发现问题再修）。
 - R7 已实现并收尾：默认歌单改为 `2819914042`（mp3online 同款，原热歌榜 `3778678` 以注释保留，已由用户确认）；未出声且服务端 3xx/4xx 的曲目按歌单顺序逐首跳过，整张试完才回列表（网络/解析失败不跳，成功起播即清零计数；跳过逻辑按当前状态收尾，不再单独验收）；播放/连接中每秒 `lv_display_trigger_activity()` 禁止锁屏，暂停/停止/出错恢复锁屏（已确认）；歌词字号 `BODY`(28px)→`TITLE`(36px)、行距 10→8px（R9 起当前句 48px）。
 - R9 已完成（真机确认）：歌词 `LV_LABEL_LONG_WRAP` 自动折行 + `lv_text_get_size` 实测行高，当前句 48px 不加粗，超长句无省略号。
+- R8 已完成（真机确认）：实测 `/api/v6/playlist/detail` 的 `s` 偏移与 `limit/offset` 均无效、`tracks` 固定为前 `n` 条（R6 的“20 首限额”作废），改为第 0 页取 `tracks`、其余页按 `trackIds` 切片批量 `/api/song/detail?ids`；`trackIds` 存为播放队列（上限 500），翻页只换展示、不打断播放与自动续播；底部 WiFi 风格翻页条 `< 1 / N >`；歌单 ID 输入框（键盘弹出时清空预填、取消恢复当前 ID）确认后写 `/flash/data/musicol/config.bin` 并重载；歌单不存在（HTTP 200 + `code 404`）提示「歌单 ID 无效」且不自动重试，空歌单显示「空歌单」。
 - 进入页面预取已完成：`ONSTART` 发 `MUSICOL_CMD_PREPARE`，曲目信息区按快照显示三态占位（正在获取 / 正在加载 / 暂无歌曲点击播放重试），不再等到点击播放才有内容。
 - 音量弹层已完成（真机确认）：控制栏最右按钮由停止改为音量，弹层调 `EPD_SOUND_MEDIA`，5 秒无操作自动关闭；实现注意点见 `musicol-development-plan.md` 8.9（垂直 slider 圆点直径等于控件宽度、`epd_ui_touch()` 有 56px 下限、`pad_all` 未导出到 RTM）。
 - 状态栏已完成：播放页此前未声明页面模式，`ui_shell` 将未注册屏幕一律按沉浸式处理而隐藏状态栏；补 `epd_app_header(screen)` 后与设置等页面一致。

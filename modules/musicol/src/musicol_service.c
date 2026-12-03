@@ -4,6 +4,8 @@
 #include "musicol_internal.h"
 
 #define MUSICOL_COMMANDS 8
+/* 歌单第 0 页等待上限：分页 worker 独立联网，服务线程只在起播/预取时等它。 */
+#define MUSICOL_PLAYLIST_WAIT_MS 8000
 
 static epd_service_t *volatile s_service;
 static rt_mq_t s_commands;
@@ -29,6 +31,10 @@ static int s_loaded_index = -1;
  * s_playlist_exhausted，由 UI 线程取走并返回列表页。 */
 static int s_skip_tried;
 static volatile bool s_playlist_exhausted;
+/* 换歌单（用户输入了新 ID）：停播并把下标归零，旧曲目从快照里摘掉。 */
+static volatile bool s_playlist_changed;
+/* s_working.track 是否来自固定测试曲（队列为空时的兜底）；用于判断能否复用。 */
+static bool s_loaded_fallback;
 
 static rt_tick_t s_clock_start;
 static musicol_snapshot_t s_published = { .revision = 1u };
@@ -117,27 +123,33 @@ bool musicol_paused(void)
 
 static int playlist_count(void)
 {
-    const musicol_playlist_t *playlist = s_working.playlist;
-    return playlist ? playlist->count : 0;
+    return musicol_playlist_count();
 }
 
 static const char *current_song_id(void)
 {
-    const musicol_playlist_t *playlist = s_working.playlist;
-    if (playlist && s_working.song_index >= 0 && s_working.song_index < playlist->count)
-        return playlist->songs[s_working.song_index].id;
-    return MUSICOL_SONG_ID;
+    const char *id = musicol_playlist_song_id(s_working.song_index);
+    return id ? id : MUSICOL_SONG_ID;
 }
 
-/* R6：起播前按当前下标取曲目/歌词/封面；歌单加载失败时退回固定测试曲，
- * 保证不联网也能验证播放链路。切歌只重取当前曲的元数据，歌单本身复用。 */
+/* R6：起播前按当前下标取曲目/歌词/封面；队列为空时退回固定测试曲，
+ * 保证不联网也能验证播放链路。切歌只重取当前曲的元数据，队列本身复用。 */
 static void prefetch_metadata(void)
 {
-    const musicol_playlist_t *playlist = musicol_playlist_load();
-    int index = 0;
-    if (playlist && playlist->count > 0)
+    int count = playlist_count();
+    if (count <= 0)
     {
-        if (s_index < 0 || s_index >= playlist->count) s_index = 0;
+        /* 展示页由 worker 加载，这里只需要第 0 页带回的完整 trackIds。
+         * 一次取满一页，列表页打开时可直接复用已发布的数据。 */
+        musicol_page_request(0, MUSICOL_LIST_ROWS_MAX);
+        musicol_playlist_wait(MUSICOL_PLAYLIST_WAIT_MS);
+        count = playlist_count();
+    }
+
+    int index = 0;
+    if (count > 0)
+    {
+        if (s_index < 0 || s_index >= count) s_index = 0;
         index = s_index;
     }
     else
@@ -145,14 +157,15 @@ static void prefetch_metadata(void)
         s_index = 0;
     }
 
-    if (!s_working.track || s_loaded_index != index || s_working.playlist != playlist)
+    const char *song_id = count > 0 ? musicol_playlist_song_id(index) : NULL;
+    bool fallback = song_id == NULL;
+    if (!s_working.track || s_loaded_index != index || s_loaded_fallback != fallback)
     {
-        s_working.track = musicol_track_load(
-            playlist && playlist->count > 0 ? playlist->songs[index].id : MUSICOL_SONG_ID,
-            epd_ui_px(MUSICOL_COVER_DESIGN_PX));
+        s_working.track = musicol_track_load(fallback ? MUSICOL_SONG_ID : song_id,
+                                             epd_ui_px(MUSICOL_COVER_DESIGN_PX));
         s_loaded_index = index;
+        s_loaded_fallback = fallback;
     }
-    s_working.playlist = playlist;
     s_working.song_index = index;
     s_working.position_s = 0;
     s_working.lyric_line = -1;
@@ -224,6 +237,25 @@ bool musicol_command_prev(void)
 bool musicol_command_next(void)
 {
     return request_switch(-1, 1);
+}
+
+void musicol_command_playlist_changed(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    s_stop = true;
+    s_switch = false;
+    s_pending_index = -1;
+    s_pending_delta = 0;
+    s_skip_tried = 0;
+    s_playlist_exhausted = false;
+    s_playlist_changed = true;
+    rt_hw_interrupt_enable(level);
+    if (s_service) epd_service_wake(s_service);
+}
+
+epd_service_t *musicol_service_handle(void)
+{
+    return s_service;
 }
 
 bool musicol_command(int command)
@@ -337,8 +369,7 @@ static int take_pending_switch(void)
     rt_base_t level = rt_hw_interrupt_disable();
     if (s_switch)
     {
-        const musicol_playlist_t *playlist = s_working.playlist;
-        int count = playlist ? playlist->count : 0;
+        int count = playlist_count();
         if (count > 0)
         {
             int base = s_index >= 0 ? s_index : 0;
@@ -596,6 +627,20 @@ static void run(epd_service_t *service)
 
     while (!epd_service_cancelled(service))
     {
+        if (!s_busy && s_playlist_changed)
+        {
+            /* 新歌单已生效：旧曲目与下标全部作废，回到空闲等用户重新选曲。 */
+            s_playlist_changed = false;
+            s_index = -1;
+            s_loaded_index = -1;
+            s_loaded_fallback = false;
+            s_working.track = NULL;
+            s_working.song_index = 0;
+            s_working.position_s = 0;
+            s_working.lyric_line = -1;
+            publish(MUSICOL_IDLE, MUSICOL_ERR_NONE);
+            continue;
+        }
         if (!s_busy && s_switch)
         {
             int target = take_pending_switch();
@@ -637,17 +682,18 @@ static void run(epd_service_t *service)
             }
             else if (command == MUSICOL_CMD_LOAD_PLAYLIST && !s_busy)
             {
-                /* 列表页在未播放时也能先取歌单；解析结果写进快照，UI 才能显示
-                 * 列表（播放时的 prefetch_metadata 也会复用同一份指针）。 */
+                /* 列表页重试：worker 失败后由状态条点击触发，只保证第 0 页
+                 * 与播放队列可用；展示页内容由列表页自己的请求填充。 */
                 if (!s_stop)
                 {
-                    const musicol_playlist_t *playlist = musicol_playlist_load();
-                    if (playlist && playlist->count > 0)
+                    if (playlist_count() <= 0)
                     {
-                        if (s_index < 0 || s_index >= playlist->count) s_index = 0;
-                        s_working.playlist = playlist;
-                        s_working.song_index = s_index;
+                        musicol_page_request(0, MUSICOL_LIST_ROWS_MAX);
+                        musicol_playlist_wait(MUSICOL_PLAYLIST_WAIT_MS);
                     }
+                    int count = playlist_count();
+                    if (count > 0 && (s_index < 0 || s_index >= count)) s_index = 0;
+                    s_working.song_index = count > 0 ? s_index : 0;
                     publish_now();
                 }
             }

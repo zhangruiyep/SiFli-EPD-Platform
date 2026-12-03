@@ -193,11 +193,23 @@ static void elapsed_apply(musicol_page_t *page, uint32_t seconds)
 
 static void track_apply(musicol_page_t *page, const musicol_track_t *track)
 {
-    epd_app_text(page->track, track->title[0] ? track->title : epd_get_str(musicol_track));
-    epd_app_text(page->artist,
-                 track->artist[0] ? track->artist : epd_get_str(musicol_artist_unknown));
-    epd_app_text(page->album,
-                 track->album[0] ? track->album : epd_get_str(musicol_album_unknown));
+    char text[MUSICOL_TEXT_MAX];
+    const lv_font_t *title_font = epd_app_font_role(EPD_FONT_TITLE);
+    const lv_font_t *small_font = epd_app_font_role(EPD_FONT_SMALL);
+
+    /* Song titles may carry symbols the UI font lacks; show spaces instead of
+     * the placeholder boxes LVGL would draw. */
+    musicol_text_filter(text, sizeof(text),
+                        track->title[0] ? track->title : epd_get_str(musicol_track), title_font);
+    epd_app_text(page->track, text);
+    musicol_text_filter(text, sizeof(text),
+                        track->artist[0] ? track->artist : epd_get_str(musicol_artist_unknown),
+                        small_font);
+    epd_app_text(page->artist, text);
+    musicol_text_filter(text, sizeof(text),
+                        track->album[0] ? track->album : epd_get_str(musicol_album_unknown),
+                        small_font);
+    epd_app_text(page->album, text);
     if (track->duration_ms)
     {
         char text[8];
@@ -261,6 +273,7 @@ static void lyric_apply(musicol_page_t *page, const musicol_snapshot_t *snapshot
     const int gap = epd_ui_px(8);
 
     const char *texts[MUSICOL_LYRIC_ROWS] = {0};
+    char filtered[MUSICOL_LYRIC_ROWS][MUSICOL_LYRIC_TEXT_MAX];
     int heights[MUSICOL_LYRIC_ROWS] = {0};
     for (int i = 0; i < MUSICOL_LYRIC_ROWS; ++i)
     {
@@ -281,12 +294,13 @@ static void lyric_apply(musicol_page_t *page, const musicol_snapshot_t *snapshot
             int index = center + i - middle;
             if (index >= 0 && index < track->lyric_count) text = track->lyric[index].text;
         }
-        texts[i] = text;
-        if (text[0] && width > 0)
+        const lv_font_t *font = i == middle ? current_font : normal;
+        musicol_text_filter(filtered[i], sizeof(filtered[i]), text, font);
+        texts[i] = filtered[i];
+        if (texts[i][0] && width > 0)
         {
             lv_point_t size;
-            lv_text_get_size(&size, text, i == middle ? current_font : normal, 0, 0, width,
-                             LV_TEXT_FLAG_NONE);
+            lv_text_get_size(&size, texts[i], font, 0, 0, width, LV_TEXT_FLAG_NONE);
             heights[i] = size.y;
         }
     }
@@ -713,6 +727,7 @@ static void page_message(gui_app_msg_type_t message)
         page->awake = lv_timer_create(awake_tick, MUSICOL_AWAKE_TIMER_MS, NULL);
         localize(page);
         s_page = page;
+        musicol_playlist_open();
         /* 进入页面先让服务预取歌单、曲目、歌词与封面并刷新界面，但不自动播放：
          * 用户点播放时曲目信息已在本地，直接进入取流。 */
         musicol_command(MUSICOL_CMD_PREPARE);

@@ -7,10 +7,47 @@
 
 #include "epd_http.h"
 #include "epd_memory.h"
+#include "storage_file.h"
 
 static bool s_json_hooks;
-static musicol_playlist_t *s_playlist;
-static volatile int s_playlist_status = MUSICOL_PLAYLIST_IDLE;
+
+/* ---- 歌单分页：展示页、播放队列与配置 ID 的状态都集中在本文件 ---- */
+/* UI 线程懒加载配置；分页 worker 只读。 */
+static volatile uint32_t s_playlist_id = MUSICOL_PLAYLIST_ID;
+static bool s_config_loaded;
+static epd_service_t *volatile s_page_service;
+
+/* 在途请求槽：任意线程写入，worker 取走后置空。 */
+static volatile bool s_request_pending;
+static int s_request_offset;
+static int s_request_count;
+static uint32_t s_request_id;
+/* worker 已取走、正在执行的请求参数；LOADING 期间据此去重，避免 UI 每轮
+ * 刷新都追加一条相同请求，让状态永远停在 LOADING。 */
+static volatile int s_active_offset;
+static volatile int s_active_count;
+static volatile uint32_t s_active_id;
+static volatile int s_status = MUSICOL_PLAYLIST_IDLE;
+static volatile uint32_t s_page_revision;
+
+/* 展示页双槽与最近一次成功发布的参数。 */
+static musicol_page_data_t *s_slots[MUSICOL_PAGE_SLOTS];
+static volatile int s_slot;
+static uint32_t s_published_id;
+static int s_published_offset = -1;
+static int s_published_count;
+
+/* 播放队列双槽：worker 只写空闲槽，服务线程读已发布槽，换歌单时不释放旧块。 */
+static char (*s_queues[MUSICOL_PAGE_SLOTS])[MUSICOL_SONG_ID_MAX];
+static volatile int s_queue_slot;
+static volatile int s_queue_count;
+static uint32_t s_queue_id;
+
+/* 当前歌单的元信息（名称/总数），由分页 worker 独占读写；ID 变更时作废。 */
+static volatile uint32_t s_meta_id;
+static volatile int s_meta_total;
+static char s_meta_name[MUSICOL_TEXT_MAX];
+
 
 /* cJSON 通过编译期宏把默认 malloc 指向下面两个函数；真正的解析分配由
  * json_hooks() 换成 PSRAM，避免几 KB 的节点挤占 SRAM 堆。 */
@@ -39,11 +76,14 @@ static void json_hooks(void)
 
 static bool http_cancelled(void *user)
 {
-    (void)user;
+    /* 分页 worker 只跟随自己的服务状态；播放线程的取消标志（换歌单时会置位）
+     * 不应中断分页请求。 */
+    if (user) return epd_service_cancelled(user);
     return musicol_cancelled();
 }
 
-char *musicol_https_get(const char *host, const char *path, int body_limit, long *size)
+char *musicol_https_get(const char *host, const char *path, int body_limit, long *size,
+                        epd_service_t *cancel_service)
 {
     epd_http_response_t response = {0};
     const epd_http_header_t headers[] = {
@@ -61,6 +101,7 @@ char *musicol_https_get(const char *host, const char *path, int body_limit, long
         .timeout_ms = 20000,
         .body_limit = body_limit,
         .cancelled = http_cancelled,
+        .user = cancel_service,
     };
     bool ok = epd_http_perform(&request, &response);
     char *body = NULL;
@@ -243,7 +284,7 @@ static void parse_lyric(musicol_track_t *track, const cJSON *root)
 
 static char *load_json(const char *path, int limit)
 {
-    return musicol_https_get("music.163.com", path, limit, NULL);
+    return musicol_https_get("music.163.com", path, limit, NULL, NULL);
 }
 
 musicol_track_t *musicol_track_load(const char *song_id, unsigned cover_px)
@@ -342,76 +383,377 @@ static void id_format(char *dst, size_t capacity, double value)
     dst[count] = '\0';
 }
 
-/* tracks 只保留 id / 歌名 / 第一歌手；trackIds（完整 200 个 id）与封面、
- * 歌词等大字段一律不解析。 */
-static void parse_playlist(musicol_playlist_t *playlist, const cJSON *root)
+/* 一页曲目只保留 id / 歌名 / 第一歌手；封面、歌词等大字段一律不解析。
+ * detail 的 tracks 用 ar，song/detail 的 songs 用 artists，两种都要兼容。 */
+static void parse_songs(musicol_page_data_t *page, const cJSON *tracks, int want)
 {
-    const cJSON *node = object_item(root, "playlist");
-    copy_text(playlist->name, sizeof(playlist->name), string_item(node, "name"));
-    const cJSON *tracks = object_item(node, "tracks");
     int count = cJSON_GetArraySize(tracks);
-    if (count > MUSICOL_PLAYLIST_MAX) count = MUSICOL_PLAYLIST_MAX;
+    if (count > want) count = want;
+    if (count > MUSICOL_LIST_ROWS_MAX) count = MUSICOL_LIST_ROWS_MAX;
     for (int i = 0; i < count; ++i)
     {
         const cJSON *track = cJSON_GetArrayItem(tracks, i);
         if (!cJSON_IsObject(track)) continue;
-        musicol_song_t *song = &playlist->songs[playlist->count];
-        const cJSON *id = object_item(track, "id");
-        if (cJSON_IsNumber(id)) id_format(song->id, sizeof(song->id), id->valuedouble);
-        else if (cJSON_IsString(id)) copy_text(song->id, sizeof(song->id), id->valuestring);
+        musicol_song_t *song = &page->songs[page->count];
+        const cJSON *song_id = object_item(track, "id");
+        if (cJSON_IsNumber(song_id)) id_format(song->id, sizeof(song->id), song_id->valuedouble);
+        else if (cJSON_IsString(song_id)) copy_text(song->id, sizeof(song->id), song_id->valuestring);
         if (!song->id[0]) continue;
         copy_text(song->title, sizeof(song->title), string_item(track, "name"));
+        const cJSON *artists = object_item(track, "ar");
+        if (!cJSON_IsArray(artists)) artists = object_item(track, "artists");
         copy_text(song->artist, sizeof(song->artist),
-                  string_item(cJSON_GetArrayItem(object_item(track, "ar"), 0), "name"));
-        playlist->count++;
+                  string_item(cJSON_GetArrayItem(artists, 0), "name"));
+        page->count++;
     }
 }
 
-int musicol_playlist_status(void)
+/* 歌单元信息：名称与总条数，只有分页 worker 读写。 */
+static void parse_meta(uint32_t id, const cJSON *root)
 {
-    return s_playlist_status;
+    const cJSON *node = object_item(root, "playlist");
+    const cJSON *total = object_item(node, "trackCount");
+    int count = cJSON_IsNumber(total) ? (int)total->valuedouble : 0;
+    /* 播放队列同样上限截断，展示页的“总条数”必须与队列一致。 */
+    if (count > MUSICOL_QUEUE_MAX) count = MUSICOL_QUEUE_MAX;
+    copy_text(s_meta_name, sizeof(s_meta_name), string_item(node, "name"));
+    s_meta_total = count;
+    s_meta_id = id;
 }
 
-const musicol_playlist_t *musicol_playlist_load(void)
+/* 用正在发布的元信息初始化一页。 */
+static void page_init(musicol_page_data_t *page, uint32_t id, int offset, int count)
 {
-    if (s_playlist) return s_playlist;
-    /* 加载只发生在服务线程；这里的重入保护只防同线程误调。 */
-    if (s_playlist_status == MUSICOL_PLAYLIST_LOADING) return NULL;
-    s_playlist_status = MUSICOL_PLAYLIST_LOADING;
+    memset(page, 0, sizeof(*page));
+    page->playlist_id = id;
+    page->offset = offset;
+    page->request_count = count;
+    page->total = s_meta_total;
+    copy_text(page->name, sizeof(page->name), s_meta_name);
+}
 
-    char path[96];
-    rt_snprintf(path, sizeof(path), "/api/v6/playlist/detail?id=%u&n=%d&s=0",
-                (unsigned)MUSICOL_PLAYLIST_ID, MUSICOL_PLAYLIST_MAX);
-    char *body = musicol_https_get("music.163.com", path, 131072, NULL);
-    musicol_playlist_t *playlist = NULL;
-    if (body)
+/* 按播放队列（trackIds）顺序批量查详情。detail 的 tracks 不支持 s 偏移，
+ * 只有这个接口能取到第 0 页以外的曲目；空页直接成功。 */
+static bool load_songs_page(musicol_page_data_t *page, int offset, int count,
+                            epd_service_t *service)
+{
+    int available = s_queue_count - offset;
+    if (available <= 0) return true;
+    if (available > count) available = count;
+
+    char path[MUSICOL_SONG_ID_MAX * MUSICOL_LIST_ROWS_MAX + 64];
+    int used = rt_snprintf(path, sizeof(path), "/api/song/detail?ids=[");
+    for (int i = 0; i < available; ++i)
+        used += rt_snprintf(path + used, sizeof(path) - (size_t)used, "%s%s", i ? "," : "",
+                            s_queues[s_queue_slot][offset + i]);
+    rt_snprintf(path + used, sizeof(path) - (size_t)used, "]");
+
+    char *body = musicol_https_get("music.163.com", path, MUSICOL_PAGE_BODY_LIMIT, NULL, service);
+    if (!body) return false;
+    json_hooks();
+    cJSON *root = cJSON_ParseWithOpts(body, NULL, 1);
+    if (root)
     {
-        json_hooks();
-        cJSON *root = cJSON_ParseWithOpts(body, NULL, 1);
-        if (root)
+        parse_songs(page, object_item(root, "songs"), available);
+        cJSON_Delete(root);
+    }
+    epd_app_free(body);
+    return root != NULL;
+}
+
+/* trackIds 是完整歌单（不受 n/s 影响）：每项通常带额外字段的对象，也可能
+ * 直接是数字。解析成功返回条数，失败返回 0。 */
+static int parse_queue(char (*queue)[MUSICOL_SONG_ID_MAX], const cJSON *root)
+{
+    const cJSON *ids = object_item(object_item(root, "playlist"), "trackIds");
+    int count = cJSON_GetArraySize(ids);
+    if (count > MUSICOL_QUEUE_MAX) count = MUSICOL_QUEUE_MAX;
+    int filled = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        const cJSON *item = cJSON_GetArrayItem(ids, i);
+        const cJSON *id = cJSON_IsObject(item) ? object_item(item, "id") : item;
+        if (cJSON_IsNumber(id)) id_format(queue[filled], MUSICOL_SONG_ID_MAX, id->valuedouble);
+        else if (cJSON_IsString(id)) copy_text(queue[filled], MUSICOL_SONG_ID_MAX, id->valuestring);
+        if (queue[filled][0]) filled++;
+    }
+    return filled;
+}
+
+/* 配置文件只在 UI 线程首次访问时读取一次；损坏或不存在时沿用默认歌单。 */
+static void config_load(void)
+{
+    if (s_config_loaded) return;
+    s_config_loaded = true;
+    char path[STORAGE_PATH_MAX];
+    uint32_t id = 0;
+    if (!storage_app_path(path, sizeof(path), "musicol", STORAGE_APP_DATA, "config.bin")) return;
+    if (!storage_record_load(path, MUSICOL_CONFIG_MAGIC, MUSICOL_CONFIG_VERSION, &id, sizeof(id))) return;
+    if (id != 0) s_playlist_id = id;
+}
+
+uint32_t musicol_playlist_id(void)
+{
+    return s_playlist_id;
+}
+
+bool musicol_playlist_id_set(uint32_t id)
+{
+    if (id == 0) return false;
+    s_config_loaded = true;
+    s_playlist_id = id;
+    /* 旧数据全部失效：队列清空、已发布页作废。即使重复确认同一个 ID，
+     * 也会因为失去去重依据而重新请求第 0 页。 */
+    rt_base_t level = rt_hw_interrupt_disable();
+    s_queue_count = 0;
+    s_queue_id = 0;
+    s_meta_total = 0;
+    s_published_offset = -1;
+    s_status = MUSICOL_PLAYLIST_IDLE;
+    s_page_revision++;
+    rt_hw_interrupt_enable(level);
+    char path[STORAGE_PATH_MAX];
+    if (!storage_app_path(path, sizeof(path), "musicol", STORAGE_APP_DATA, "config.bin"))
+        return false;
+    return storage_record_save(path, MUSICOL_CONFIG_MAGIC, MUSICOL_CONFIG_VERSION, &id, sizeof(id));
+}
+
+int musicol_playlist_count(void)
+{
+    return s_queue_count;
+}
+
+const char *musicol_playlist_song_id(int index)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    const char *id = NULL;
+    if (index >= 0 && index < s_queue_count && s_queues[s_queue_slot]) id = s_queues[s_queue_slot][index];
+    rt_hw_interrupt_enable(level);
+    return id;
+}
+
+/* 两块槽按需分配；任一失败返回 NULL，由调用方按加载失败处理。 */
+static bool slots_ensure(void)
+{
+    for (int i = 0; i < MUSICOL_PAGE_SLOTS; ++i)
+    {
+        if (!s_slots[i]) s_slots[i] = epd_app_alloc(sizeof(musicol_page_data_t), EPD_APP_PSRAM);
+        if (!s_queues[i])
+            s_queues[i] = epd_app_alloc(MUSICOL_SONG_ID_MAX * MUSICOL_QUEUE_MAX, EPD_APP_PSRAM);
+        if (!s_slots[i] || !s_queues[i]) return false;
+    }
+    return true;
+}
+
+static void page_publish(musicol_page_data_t *page, int request_count,
+                         char (*queue)[MUSICOL_SONG_ID_MAX], int queue_count)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    s_published_id = page->playlist_id;
+    s_published_offset = page->offset;
+    /* 记录请求条数而不是实际条数：末页不足一页时仍能命中请求去重。 */
+    s_published_count = request_count;
+    s_slot ^= 1;
+    if (queue && queue_count > 0)
+    {
+        s_queue_slot ^= 1;
+        s_queue_count = queue_count;
+        s_queue_id = page->playlist_id;
+    }
+    s_status = MUSICOL_PLAYLIST_READY;
+    s_page_revision++;
+    rt_hw_interrupt_enable(level);
+}
+
+static void page_fail(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    s_status = MUSICOL_PLAYLIST_FAILED;
+    s_page_revision++;
+    rt_hw_interrupt_enable(level);
+    rt_kprintf("[musicol] playlist page failed ms=%lu\n", musicol_ms());
+}
+
+/* 歌单不存在：接口仍返回 HTTP 200，正文是 {"code":404,"message":"歌单不存在"}。
+ * 与网络失败分开，UI 提示「歌单 ID 无效」。 */
+static void page_invalid(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    s_status = MUSICOL_PLAYLIST_INVALID;
+    s_page_revision++;
+    rt_hw_interrupt_enable(level);
+    rt_kprintf("[musicol] playlist invalid ms=%lu\n", musicol_ms());
+}
+
+/* worker 线程：请求一页并解析。第 0 页复用 detail 的 tracks（一次请求同时带回
+ * 元信息与 trackIds）；其余页按 trackIds 顺序批量查 song/detail。 */
+static void page_load(epd_service_t *service, uint32_t id, int offset, int count)
+{
+    cJSON *root = NULL;
+    char (*queue)[MUSICOL_SONG_ID_MAX] = NULL;
+    int queue_count = 0;
+
+    json_hooks();
+    if (!slots_ensure())
+    {
+        page_fail();
+        return;
+    }
+
+    bool want_meta = offset == 0 || s_meta_id != id || s_meta_total <= 0;
+    if (want_meta)
+    {
+        char path[96];
+        rt_snprintf(path, sizeof(path), "/api/v6/playlist/detail?id=%u&n=%d&s=0", (unsigned)id,
+                    offset == 0 ? count : 1);
+        char *body = musicol_https_get("music.163.com", path, MUSICOL_PAGE_BODY_LIMIT, NULL,
+                                       service);
+        if (!body)
         {
-            playlist = epd_app_alloc(sizeof(*playlist), EPD_APP_PSRAM);
-            if (playlist)
-            {
-                memset(playlist, 0, sizeof(*playlist));
-                parse_playlist(playlist, root);
-                if (playlist->count <= 0)
-                {
-                    epd_app_free(playlist);
-                    playlist = NULL;
-                }
-            }
-            cJSON_Delete(root);
+            page_fail();
+            return;
         }
+        root = cJSON_ParseWithOpts(body, NULL, 1);
         epd_app_free(body);
+        if (!root)
+        {
+            page_fail();
+            return;
+        }
+        /* 歌单不存在时接口返回 200 + code 404，正文没有 playlist 对象。 */
+        if (!cJSON_IsObject(object_item(root, "playlist")))
+        {
+            cJSON_Delete(root);
+            page_invalid();
+            return;
+        }
+        parse_meta(id, root);
+        if (s_queue_id != id)
+        {
+            queue = s_queues[s_queue_slot ^ 1];
+            queue_count = parse_queue(queue, root);
+        }
     }
-    if (!playlist)
+
+    /* 歌单存在但曲目为 0 时正常发布空页，由 UI 显示「空歌单」。 */
+    bool detail_page = offset == 0 && root;
+    musicol_page_data_t *page = s_slots[s_slot ^ 1];
+    page_init(page, id, offset, count);
+    if (detail_page)
+        parse_songs(page, object_item(object_item(root, "playlist"), "tracks"), count);
+    if (root) cJSON_Delete(root);
+
+    if (!detail_page && !load_songs_page(page, offset, count, service))
     {
-        s_playlist_status = MUSICOL_PLAYLIST_FAILED;
-        rt_kprintf("[musicol] playlist load failed ms=%lu\n", musicol_ms());
-        return NULL;
+        page_fail();
+        return;
     }
-    s_playlist = playlist;
-    s_playlist_status = MUSICOL_PLAYLIST_READY;
-    return playlist;
+    rt_kprintf("[musicol] page ok off=%d n=%d total=%d count=%d ms=%lu\n", offset, count,
+               page->total, page->count, musicol_ms());
+    page_publish(page, count, queue, queue_count);
 }
+
+static void page_run(epd_service_t *service)
+{
+    while (!epd_service_cancelled(service))
+    {
+        rt_base_t level = rt_hw_interrupt_disable();
+        bool pending = s_request_pending;
+        int offset = s_request_offset;
+        int count = s_request_count;
+        uint32_t id = s_request_id;
+        if (pending)
+        {
+            s_request_pending = false;
+            s_active_offset = offset;
+            s_active_count = count;
+            s_active_id = id;
+            s_status = MUSICOL_PLAYLIST_LOADING;
+            s_page_revision++;
+        }
+        rt_hw_interrupt_enable(level);
+        if (!pending)
+        {
+            epd_service_wait(service, RT_WAITING_FOREVER);
+            continue;
+        }
+        page_load(service, id, offset, count);
+    }
+    s_page_service = NULL;
+}
+
+static const epd_background_t musicol_page_definition = {
+    .run = page_run,
+    .stack_size = 16384,
+    .priority = 22,
+    .network = true,
+};
+
+bool musicol_page_request(int offset, int count)
+{
+    if (offset < 0 || count <= 0) return false;
+    if (count > MUSICOL_LIST_ROWS_MAX) count = MUSICOL_LIST_ROWS_MAX;
+    uint32_t id = s_playlist_id;
+
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool same_pending = s_request_pending && s_request_offset == offset && s_request_count == count
+        && s_request_id == id;
+    bool same_active = s_status == MUSICOL_PLAYLIST_LOADING && s_active_offset == offset
+        && s_active_count == count && s_active_id == id;
+    bool same_published = s_status == MUSICOL_PLAYLIST_READY && s_published_id == id
+        && s_published_offset == offset && s_published_count == count;
+    bool queued = false;
+    if (!same_pending && !same_active && !same_published)
+    {
+        s_request_offset = offset;
+        s_request_count = count;
+        s_request_id = id;
+        s_request_pending = true;
+        queued = true;
+    }
+    rt_hw_interrupt_enable(level);
+
+    epd_service_t *service = s_page_service;
+    if (service) epd_service_wake(service);
+    return queued;
+}
+
+const musicol_page_data_t *musicol_page_get(int *status)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    int state = s_status;
+    const musicol_page_data_t *page = state == MUSICOL_PLAYLIST_READY ? s_slots[s_slot] : NULL;
+    rt_hw_interrupt_enable(level);
+    if (status) *status = state;
+    return page;
+}
+
+uint32_t musicol_page_revision(void)
+{
+    return s_page_revision;
+}
+
+void musicol_playlist_open(void)
+{
+    config_load();
+    if (s_page_service) return;
+    epd_service_t *owner = musicol_service_handle();
+    if (!owner) return;
+    s_page_service = app_service_start_auxiliary(owner, "page", &musicol_page_definition);
+    rt_kprintf("[musicol] page worker %s ms=%lu\n", s_page_service ? "started" : "failed",
+               musicol_ms());
+}
+
+bool musicol_playlist_wait(int timeout_ms)
+{
+    rt_tick_t start = rt_tick_get();
+    while (!musicol_cancelled())
+    {
+        if (musicol_playlist_count() > 0) return true;
+        if (s_status == MUSICOL_PLAYLIST_FAILED) return false;
+        if (since_ms(start) >= (unsigned long)timeout_ms) return false;
+        rt_thread_mdelay(50);
+    }
+    return false;
+}
+

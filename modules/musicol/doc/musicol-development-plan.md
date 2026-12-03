@@ -83,7 +83,7 @@ P1、R2、R3、R4 均已完成并真机验证；R6（歌单前 20 首播放）�
 3. R7：整单自动跳过、播放期禁锁屏、默认歌单、歌词字号；已实现、全量重刷烧录并推送 `db41be9`，按 8.6 验收。
    默认歌单/禁锁屏/字号已由用户确认；用户确认按当前状态收尾，不再单独验收（2026-12-03），后续发现问题再修。
 4. 文档与提交：spec/plan 已随 R9 与 2026-12-03 UI 项一同提交；本轮仅回填文档与 legal-notice 措辞。
-5. R8：歌单完整获取 + 翻页（容量 50、按页懒加载），方案已确认但**暂不实施**，见 8.7；待后续安排。
+5. R8：完整歌单分页展示、歌单 ID 输入与持久化、WiFi 风格翻页条，已实现并真机验证，见 8.7。
 6. R9：歌词完整显示（方案 A：自动换行 + 实测行高 + 当前句 48px 不加粗），已实现并通过真机验收，见 8.8。
 
 ## 1. 阶段进度
@@ -103,6 +103,7 @@ P1、R2、R3、R4 均已完成并真机验证；R6（歌单前 20 首播放）�
 | UI-2 | 进入播放页预取 + 三态占位文案（正在获取/正在加载/暂无歌曲重试） | ✅ 已完成（`9b3919a`，真机确认） |
 | UI-3 | 停止按钮改音量按钮 + 垂直音量弹层（媒体音量、5 秒无操作关闭） | ✅ 已完成（`5860eae`，真机确认） |
 | UI-4 | 播放页恢复系统状态栏（`epd_app_header`） | ✅ 已完成（`f872719`，真机确认） |
+| R8 | 完整歌单分页展示、歌单 ID 输入与持久化、WiFi 风格翻页条 | ✅ 已完成（真机确认：输入可见、翻页内容正确、非法 ID 提示无效） |
 
 R2 已完成：删除 musicol 自己的冗余 DNS 解析；去掉 warm-up 请求；CDN URL 整曲复用且失效时回退重走 302；
 起播改为「302 → 首段 `Range: bytes=0-24575`（拿总长 + 填 ring 开头）→ 开解码器 → `Range: bytes=24576-` 续传」，
@@ -138,12 +139,12 @@ R4 在起播前一次性取歌曲详情、LRC 歌词、封面与歌单：曲目�
 | 切歌 | 立即静音 → cancel 旧流 → 等 perform 返回 → close 解码器/清 ring → 新流；R6 由列表选曲、上一首/下一首或自动续播触发 |
 | 暂停 | 在块边界立即 COMPLETE 断连（HTTP 引擎无法挂起 socket），恢复按 `received` 发 Range 续传 |
 | UI 刷新 | 按歌词句刷新，不逐字、不做 300 ms 轮询、不主动 `lv_refresh`；歌词区 5 行，只有行变化时重写 |
-| 预取 | 歌词/封面/歌单在播放前取完，播放中零 HTTP；歌单只取前 20 首元数据，封面/歌词只取当前曲 |
-| 歌单 | 默认 `2819914042`（原热歌榜 `3778678` 注释保留），`n=20&s=0` 由服务端只下发 20 条 `tracks`（`trackIds` 仍全量但忽略）；不做分页/搜索/账号/整曲缓存 |
+| 预取 | 歌词/封面/歌单在播放前取完，播放中零 HTTP；歌单只取元信息与第 0 页，其余页按展示需要分页请求 |
+| 歌单 | 默认 `2819914042`（原热歌榜 `3778678` 注释保留）；`trackIds` 为完整播放队列（上限 500）；第 0 页取 `tracks`，其余页按 id 批量 `/api/song/detail`；不做搜索/账号/整曲缓存 |
 | 封面 | 按显示像素请求 `imageView&thumbnail=WxH&type=jpg`（强制 JPEG），硬件 JPEGD → EPIC 4 级抖动 → L8 |
 | 布局 | 控件位置/尺寸全部由 `epd_ui_content_area()` + `epd_ui_px/epd_ui_touch` 计算，不写死屏幕坐标 |
 | 额度 | HTTP 侧保持明文 64 KiB / TLS 256 KiB + 8 KiB SRAM（`STREAM_WORK_SRAM` 是 DNS 的唯一额度来源） |
-| 后续顺序 | R6/R7 已按当前状态收尾（2026-12-03 起不再单独验收）；后续只剩 R8（完整歌单 + 翻页）待实施 |
+| 后续顺序 | R6/R7 已按当前状态收尾（2026-12-03 起不再单独验收）；R8 已完成，后续只按真机反馈修问题 |
 
 ## 4. 架构与模块
 
@@ -155,10 +156,10 @@ R4 在起播前一次性取歌曲详情、LRC 歌词、封面与歌单：曲目�
 | `musicol_stream.c` | `epd_http_stream_perform` → ring；水位背压、Range 续传、起播判定 |
 | `musicol_player.c` | ring 生命周期与 `mp3ctrl_open_ringbuffer/play/close` |
 | `musicol_cache.c` / `musicol_ne.c` | 歌词/封面/歌单缓存与网易云协议解析（纯函数） |
-| `musicol_meta.c` | 歌曲详情/LRC 歌词/歌单前 20 首预取与解析（cJSON 走 PSRAM 分配器） |
+| `musicol_meta.c` | 歌曲详情/LRC 歌词/封面地址预取，歌单元信息、分页请求与解析（cJSON 走 PSRAM 分配器） |
 | `musicol_cover.c` | 封面缩略图下载、硬件 JPEGD 解码、EPIC 抖动成 L8 |
 | `musicol_ui.c` | 播放页：只读快照、发命令、单步刷新、垂直音量弹层 |
-| `musicol_list.c` | 歌单列表子页：分页、当前曲标记、选曲命令（R6 新增） |
+| `musicol_list.c` | 歌单列表子页：ID 输入与键盘、按页请求/渲染、WiFi 风格翻页条、当前曲标记、选曲命令（R6 新增，R8 扩展） |
 
 worker：`app_service_start`，栈 24576（PSRAM），`MUSICOL_PRIO_NET=20`（app_service 只接受 ≥20，main=19 无法取更高），网络任务。
 
@@ -272,39 +273,23 @@ UI play → mq → worker
 - 歌词字号：五行歌词由 `EPD_FONT_BODY`（28px）改为 `EPD_FONT_TITLE`（36px），行距 10px→8px，页创建与 `lyric_apply()` 同步；五行总高仍小于歌词区，保持垂直居中。（R9 起当前句改为 `EPD_FONT_HEADLINE` 48px 且不加粗，各行高度改为实测，见 8.8。）
 - 验收：真机确认不可播放曲目逐首跳过、整单不可播时回列表；播放中不锁屏、暂停后按设置锁屏；歌词字号可读。
 
-### 8.7 R8 歌单完整获取与翻页（方案已确认，暂不实施）
+### 8.7 R8 完整歌单分页与 ID 输入（已实现并真机验证）
 
-背景：2026-12-03 实测 `/api/v6/playlist/detail` 对匿名请求把 `playlist.tracks` 固定截断为 10 条，`n` 参数失效（8.1 的“n=20 返回 20 条”作废）。设备日志 `songs=10` 与 PC 复现完全一致（解压后同为 34161 B），不是设备侧截断。目标改为“能完整获取歌单”，容量上限 50 首。
+背景：2026-12-03 实测 `/api/v6/playlist/detail` 对匿名请求把 `playlist.tracks` 固定截断为前 `n` 条，`s` 偏移与 `limit/offset` 均被忽略，`trackIds` 始终为全量（8.1 的“n=20 返回 20 条”作废）。原计划的 weapi + 自实现 crypto 方案作废，改为“detail 取第 0 页 + song/detail 批量取其余页”。
 
-已实测（PC Node 复现 weapi 加密）：
+方案（已实施）：
 
-- `POST /weapi/v3/playlist/detail`（limit=1000）→ 200，`trackCount=50`、`trackIds=50`，`tracks` 仍 10 条；解压 34 KB。
-- `POST /weapi/v6/playlist/detail?n=20` → `tracks=20`，解压 56.7 KB；`n=50` → 50 条 123 KB（逼近 128 KiB `body_limit`）；`s` 偏移被忽略，无法翻页。
-- `/api/song/detail?ids=[20 个 id]` → 20 条歌名/歌手，63.7 KB。
-- 匿名请求不带 cookie 也返回 200。
-- 固件只向应用导出 mbedtls 的 SSL 符号，且 `MBEDTLS_AES_ALT`/`MBEDTLS_RSA_ALT` 开启，AES/RSA 只能应用内自实现。
+1. 数据源：第 0 页用 `GET /api/v6/playlist/detail?id=<id>&n=<每页条数>&s=0` 的 `tracks`；其余页按 `trackIds` 切片请求 `GET /api/song/detail?ids=[...]`，返回顺序与请求一致。注意 song/detail 的歌手字段是 `artists`，playlist detail 是 `ar`，解析时两者都兼容。
+2. 播放队列：解析全量 `trackIds` 存 PSRAM 双槽，上限 `MUSICOL_QUEUE_MAX=500`；播放/上一首/下一首/自动续播都按队列下标，与展示页解耦，翻页不打断播放。
+3. 分页 worker：`app_service_start_auxiliary()` 独立线程（16 KB 栈、priority 22、`network=true`）完成 HTTP + 解析 + 原子发布。UI 侧只读 `musicol_page_get()` 与 `musicol_page_revision()`；请求按 offset/count/id 去重（在途/已发布）。
+4. 取消判据：分页请求只看 worker 自己的 `epd_service_cancelled()`，换歌单时播放线程的 `s_stop` 不会把分页请求取消（否则页面显示“加载失败”）。
+5. 展示页双槽：UI 持有的页在下一次加载时不被覆盖；每页记录 `playlist_id/offset/total/request_count`，列表页据此判断是否需要重发请求；只有拿到当前歌单的有效 `total` 时才钳制页码。
+6. 每页条数按内容区高度计算（上限 `MUSICOL_LIST_ROWS_MAX=10`），底部为 WiFi 风格翻页条（72x44 圆角按钮 + 中间页码 `< 1 / N >`）。
+7. 歌单 ID：顶部输入框显示当前 ID，数字键盘弹出时清空输入框（否则 10 位上限被预填占满，新输入会被键盘静默丢弃，用户看不到自己输入的内容）；确认后写 `/flash/data/musicol/config.bin`（magic `MSC1`，version 1）并重载第 0 页，取消则恢复当前 ID。
+8. 异常区分：歌单不存在时接口仍返回 HTTP 200 + `{"code":404}`，正文没有 `playlist` 对象，按 `MUSICOL_PLAYLIST_INVALID` 提示「歌单 ID 无效」且不自动重试；网络失败仍显示「加载失败，点击重试」；`trackCount=0` 的空歌单正常发布空页并显示「空歌单」。
+9. body_limit 取 128 KiB：500 首的 `trackIds` 约 30 KB，一页 9 首详情约 31 KB。
 
-方案：
-
-1. 新增 `musicol_weapi.c`：AES-128-CBC（PKCS7）+ base64 + 1024-bit RSA raw modpow（e=65537），生成 `params=...&encSecKey=...`；`secKey` 为 16 位 hex 随机串，`encSecKey` 固定补足 256 hex 字符。
-2. `musicol_meta.c` 增加 `musicol_https_post()`，复用 `epd_http_perform` 的 `method/body`、gzip、取消与超时。
-3. 加载：`POST /weapi/v3/playlist/detail`（limit=1000）→ 解析 `trackCount` 与 `trackIds`，`count = min(trackCount, 50)`，先写入全部 id（播放不依赖详情）→ 只取第 1 页详情补齐 title/artist。
-4. 翻页懒加载：新增 `MUSICOL_CMD_LOAD_PAGE(start,count)`；列表页首次打开与每次翻页下发，服务线程按批 `/api/song/detail?ids=[...]` 补齐该页，写入后发布 revision；未加载行显示“加载中”。
-5. 容量：`MUSICOL_PLAYLIST_MAX` 20→50（约 11 KB PSRAM），每条增加 `loaded` 标记。
-6. 列表页行数 = min(内容区高度 / 行高, `MUSICOL_LIST_ROWS_MAX`)=10 行/页（当前布局），50 首即 **5 页**；页数按 `count` 计算，不等详情返回。
-7. 不保留 v6 兜底；旧 GET 实现在原处以 `#if 0`/注释保留，不删除。
-
-改动面：新增 `musicol_weapi.c`（SConscript 若按 `src/*.c` 通配则无需改）、`musicol_meta.c`、`musicol_internal.h`、`musicol_service.c`、`musicol_list.c`；i18n 复用“加载中/加载失败”，无新增平台代码。
-
-并发：id 在首个响应里一次性写入；详情按页填充，写完字符串后置 `loaded=1`，UI 只显示 `loaded` 行的文本；列表仍只由服务线程写、UI 只读快照。
-
-验收：
-
-- 日志 `playlist total=50 ids=50`；首屏 10 行均有歌名；翻到第 2 页只新增一次 `song/detail`（10 个 id）；5 页均可翻，序号/页脚正确。
-- 选中尚未加载详情的行也能按 id 正常起播；播放中翻页属于用户主动请求，与“自动续播不请求”分开判定。
-- 无断言、无 `no more data`、无 ring/作用域泄漏、`underruns` 不增长。
-
-风险与回滚：自实现 crypto 需用固定 secKey 与 Node 结果对拍、再以真机 200 校验；首次加载多 3 次请求；网易若改 weapi 规则则整体失效（按要求不保留 v6 兜底）。新代码独立文件，回退时恢复旧 `load_playlist` 与 `#if 0` 段即可，无平台/存储格式变更。
+验收：真机确认输入过程可见、合法 ID 刷新列表、非法 ID 提示无效、翻页内容与页码一致、跨页续播正常；回归播放页三态占位、音量弹层、状态栏与歌词滚动。
 
 ### 8.8 R9 歌词完整显示（方案 A，已实现并通过真机验收）
 

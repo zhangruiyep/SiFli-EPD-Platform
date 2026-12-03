@@ -68,6 +68,85 @@ bool url_from_location(musicol_url_t *url, const musicol_url_t *base,
     return true;
 }
 
+/* UTF-8 encoding constants for the small decoder below. */
+#define UTF8_LEAD2_PREFIX   0xC0u
+#define UTF8_LEAD2_MASK     0xE0u
+#define UTF8_LEAD3_PREFIX   0xE0u
+#define UTF8_LEAD3_MASK     0xF0u
+#define UTF8_LEAD4_PREFIX   0xF0u
+#define UTF8_LEAD4_MASK     0xF8u
+#define UTF8_CONT_PREFIX    0x80u
+#define UTF8_CONT_MASK      0xC0u
+#define UTF8_PAYLOAD_BITS   6u
+#define UTF8_INVALID_CODE   0xFFFDu
+/* C0 controls are not rendered by the label either, so treat them as missing. */
+#define TEXT_PRINTABLE_MIN  0x20u
+
+/* Decode one UTF-8 code point and advance *cursor. Invalid input consumes one
+ * byte so the caller always makes progress. */
+static uint32_t utf8_decode(const char **cursor)
+{
+    const unsigned char *bytes = (const unsigned char *)*cursor;
+    uint32_t code = bytes[0];
+    unsigned extra;
+
+    if (code < UTF8_LEAD2_PREFIX)
+    {
+        *cursor += 1;
+        return code;
+    }
+    if ((code & UTF8_LEAD2_MASK) == UTF8_LEAD2_PREFIX) { code &= ~UTF8_LEAD2_MASK; extra = 1; }
+    else if ((code & UTF8_LEAD3_MASK) == UTF8_LEAD3_PREFIX) { code &= ~UTF8_LEAD3_MASK; extra = 2; }
+    else if ((code & UTF8_LEAD4_MASK) == UTF8_LEAD4_PREFIX) { code &= ~UTF8_LEAD4_MASK; extra = 3; }
+    else
+    {
+        *cursor += 1;
+        return UTF8_INVALID_CODE;
+    }
+    for (unsigned index = 1; index <= extra; ++index)
+    {
+        if ((bytes[index] & UTF8_CONT_MASK) != UTF8_CONT_PREFIX)
+        {
+            *cursor += 1;
+            return UTF8_INVALID_CODE;
+        }
+        code = (code << UTF8_PAYLOAD_BITS) | (bytes[index] & ~UTF8_CONT_MASK);
+    }
+    *cursor += extra + 1;
+    return code;
+}
+
+void musicol_text_filter(char *text, size_t capacity, const char *source,
+                         const lv_font_t *font)
+{
+    size_t used = 0;
+    const char *cursor = source;
+
+    if (!text || !source || !font || capacity == 0) return;
+    while (*cursor && used + 1 < capacity)
+    {
+        const char *start = cursor;
+        uint32_t code = utf8_decode(&cursor);
+        size_t bytes = (size_t)(cursor - start);
+        lv_font_glyph_dsc_t glyph;
+        /* LVGL resolves the code point through the Emoji and Montserrat
+         * fallbacks here; a miss means it would draw a placeholder box. */
+        bool drawable = code >= TEXT_PRINTABLE_MIN &&
+                        lv_font_get_glyph_dsc(font, &glyph, code, 0) &&
+                        !glyph.is_placeholder;
+
+        if (!drawable)
+        {
+            text[used++] = ' ';
+            continue;
+        }
+        if (used + bytes >= capacity) break;
+        memmove(text + used, start, bytes);
+        used += bytes;
+    }
+    text[used] = '\0';
+}
+
 bool ci_equal(const char *a, const char *b)
 {
     while (*a && *b)
