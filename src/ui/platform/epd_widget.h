@@ -35,7 +35,8 @@ typedef enum
     EPD_WIDGET_TPL_LIST,         /* Header + up to 4 item rows with right tag */
     EPD_WIDGET_TPL_MEDIA,        /* Track title + artist + transport controls */
     EPD_WIDGET_TPL_ACTIONS,      /* Header + 2..3 quick action pills */
-    EPD_WIDGET_TPL_CANVAS        /* Custom L8 bitmap escape hatch (<= 32 KiB) */
+    EPD_WIDGET_TPL_CANVAS,       /* Custom L8 bitmap escape hatch (<= 32 KiB) */
+    EPD_WIDGET_TPL_MEDIA_LARGE   /* Cover + title/artist + transport controls */
 } epd_widget_template_t;
 
 #define EPD_WIDGET_FLAG_PLAYING   (1u << 0)

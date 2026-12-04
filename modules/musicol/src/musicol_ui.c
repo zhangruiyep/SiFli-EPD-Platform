@@ -742,7 +742,9 @@ static void page_message(gui_app_msg_type_t message)
     else if (message == GUI_APP_MSG_ONSTOP)
     {
         volume_popup_close(page);
-        musicol_command(MUSICOL_CMD_STOP);
+        /* 离开页面（如 HOME 手势）不停播：应用声明了 background，服务线程继续
+         * 取流/播放，桌面与控制中心才有可控制的媒体会话。真正的停止由服务
+         * 被回收（app_service 停止）或用户点停止触发。 */
         epd_app_ui_listen(page->screen, 0, NULL, NULL);
         if (page->awake)
         {

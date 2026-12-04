@@ -30,7 +30,7 @@
 
 #define HOME_LAYOUT_PATH STORAGE_FLASH_ROOT "/system/home_layout.bin"
 #define HOME_LAYOUT_MAGIC 0x324C4D48u /* "HML2" */
-#define HOME_LAYOUT_VERSION 2u
+#define HOME_LAYOUT_VERSION 3u /* v3: 默认桌面加入 musicol 4x1 媒体小工具 */
 #define HOME_DOCK_PATH STORAGE_FLASH_ROOT "/system/home_dock.bin"
 #define HOME_DOCK_MAGIC 0x4B434F44u
 #define HOME_DOCK_VERSION 1u
@@ -1290,6 +1290,25 @@ static void home_media_btn_click(lv_event_t *event)
     }
 }
 
+static void home_media_large_click(lv_event_t *event)
+{
+    epd_media_command_t cmd = (epd_media_command_t)(uintptr_t)lv_event_get_user_data(event);
+    epd_media_t m = {0};
+    uint32_t rev = 0;
+    /* 按钮在卡片内部：不拦住冒泡的话，卡片会把同一次点击当成“打开应用”。 */
+    lv_event_stop_bubbling(event);
+    /* 只控制自己发布过会话的应用，避免抢占其它音乐应用的媒体会话。 */
+    if (epd_media_read(&m, &rev) && !strcmp(m.app_id, "musicol"))
+    {
+        if (cmd == EPD_MEDIA_PLAY && m.playing) cmd = EPD_MEDIA_PAUSE;
+        epd_media_send(m.app_id, cmd);
+    }
+    else
+    {
+        home_launch_app("musicol");
+    }
+}
+
 static void home_simple_action(lv_event_t *event)
 {
     if (!current || !current->foreground || storage_changing() || pending_page != NAV_IDLE) return;
@@ -1603,6 +1622,81 @@ static void home_render_folder_tile(home_state_t *home, unsigned item_idx,
     }
 }
 
+/* 读取应用发布的 L8 画布并挂到 parent 上；像素缓冲交由 home 统一释放。 */
+static bool home_widget_canvas(home_state_t *home, lv_obj_t *parent,
+                               const char *app_id, const char *widget_id,
+                               int w, int h, int radius)
+{
+    if (home->tracked_canvas_count >= HOME_MAX_TRACKED_CANVAS) return false;
+    uint8_t *px = NULL;
+    uint16_t cw = 0, ch = 0;
+    if (!epd_widget_read_canvas(app_id, widget_id, &px, &cw, &ch)) return false;
+
+    uint32_t stride = lv_draw_buf_width_to_stride(cw, LV_COLOR_FORMAT_L8);
+    if (stride < cw) stride = cw;
+    size_t data_size = (size_t)stride * (size_t)ch;
+    size_t align = 32u;
+#if defined(LV_DRAW_BUF_ALIGN) && (LV_DRAW_BUF_ALIGN > 32)
+    align = (size_t)LV_DRAW_BUF_ALIGN;
+#endif
+    uint8_t *raw = epd_app_alloc(data_size + align - 1u, EPD_APP_PSRAM);
+    if (!raw)
+    {
+        epd_app_free(px);
+        return false;
+    }
+    uint8_t *aligned = (uint8_t *)(((uintptr_t)raw + align - 1u) & ~(uintptr_t)(align - 1u));
+    if (stride == cw)
+        memcpy(aligned, px, data_size);
+    else
+    {
+        for (uint16_t row = 0; row < ch; ++row)
+        {
+            memcpy(aligned + (size_t)row * stride, px + (size_t)row * cw, cw);
+            memset(aligned + (size_t)row * stride + cw, 0, stride - cw);
+        }
+    }
+#ifdef PSRAM_CACHE_WB
+    mpu_dcache_clean(aligned, data_size);
+#endif
+    epd_app_free(px);
+
+    home_canvas_slot_t *cs = &home->tracked_canvases[home->tracked_canvas_count++];
+    memset(cs, 0, sizeof(*cs));
+    cs->pixels = raw;
+    cs->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    cs->dsc.header.cf = LV_COLOR_FORMAT_L8;
+    cs->dsc.header.w = cw;
+    cs->dsc.header.h = ch;
+    cs->dsc.header.stride = stride;
+    cs->dsc.data_size = (uint32_t)data_size;
+    cs->dsc.data = aligned;
+    /* v9.4 的 clip_corner 只对含有子对象的容器生成圆角遮罩，image 自身没有子节点，
+     * 圆角裁不到像素内容。这里套一层透明圆角容器，让图片作为子对象被裁成圆角，
+     * 再叠一圈 1px 描边压住图片直边，保证和卡片外框风格一致。 */
+    lv_obj_t *clip = home_create_box(parent, 0, 0, w, h);
+    lv_obj_set_style_bg_opa(clip, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_radius(clip, radius, 0);
+    lv_obj_set_style_clip_corner(clip, true, 0);
+    lv_obj_remove_flag(clip, LV_OBJ_FLAG_CLICKABLE);
+
+    cs->img = lv_image_create(clip);
+    epd_obj_init(cs->img);
+    lv_obj_set_size(cs->img, w, h);
+    lv_obj_set_pos(cs->img, 0, 0);
+    lv_image_set_src(cs->img, &cs->dsc);
+    lv_image_set_inner_align(cs->img, LV_IMAGE_ALIGN_COVER);
+    lv_obj_remove_flag(cs->img, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *ring = home_create_box(parent, 0, 0, w, h);
+    lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_radius(ring, radius, 0);
+    lv_obj_set_style_border_width(ring, 1, 0);
+    lv_obj_set_style_border_color(ring, BLOOM_COLOR_BORDER_CRISP, 0);
+    lv_obj_remove_flag(ring, LV_OBJ_FLAG_CLICKABLE);
+    return true;
+}
+
 static void home_render_widget_tile(home_state_t *home, unsigned item_idx,
                                     int x, int y, int w, int h)
 {
@@ -1666,6 +1760,7 @@ static void home_render_widget_tile(home_state_t *home, unsigned item_idx,
     {
         if (!strcmp(it->app_id, "books")) tpl = EPD_WIDGET_TPL_PROGRESS;
         else if (!strcmp(it->app_id, "music")) tpl = EPD_WIDGET_TPL_MEDIA;
+        else if (!strcmp(it->app_id, "musicol")) tpl = EPD_WIDGET_TPL_MEDIA_LARGE;
         else if (!strcmp(it->app_id, "calendr") || !strcmp(it->app_id, "notes")) tpl = EPD_WIDGET_TPL_LIST;
     }
 
@@ -1674,7 +1769,7 @@ static void home_render_widget_tile(home_state_t *home, unsigned item_idx,
     {
         epd_media_t m = {0};
         uint32_t mrev = 0;
-        bool has_m = epd_media_read(&m, &mrev) && m.app_id[0];
+        bool has_m = epd_media_read(&m, &mrev) && m.app_id[0] && !strcmp(m.app_id, it->app_id);
         int badge_s = epd_ui_px(64);
         lv_obj_t *badge = home_create_box(card, pad, (card_h - badge_s) / 2, badge_s, badge_s);
         bloom_style_card_white(badge, BLOOM_RADIUS_PILL);
@@ -1733,6 +1828,90 @@ static void home_render_widget_tile(home_state_t *home, unsigned item_idx,
         return;
     }
 
+    /* Media Large Template (musicol 2x1 / 4x1)：封面 + 传输控制，4x1 另加歌名/歌手 */
+    if (tpl == EPD_WIDGET_TPL_MEDIA_LARGE)
+    {
+        epd_media_t m = {0};
+        uint32_t mrev = 0;
+        bool has_m = epd_media_read(&m, &mrev) && !strcmp(m.app_id, it->app_id);
+        bool wide = it->span_x >= 4u;
+        int gpad = epd_ui_px(wide ? 20 : 16);
+        int cover_s = epd_ui_px(wide ? 112 : 88);
+
+        lv_obj_t *cover_box = home_create_box(card, gpad, (card_h - cover_s) / 2, cover_s, cover_s);
+        lv_obj_set_style_bg_opa(cover_box, LV_OPA_TRANSP, 0);
+        lv_obj_remove_flag(cover_box, LV_OBJ_FLAG_CLICKABLE);
+        if (!(has_snap && (snap.flags & EPD_WIDGET_FLAG_HAS_THUMB) &&
+              home_widget_canvas(home, cover_box, it->app_id, it->widget_id,
+                                 cover_s, cover_s, epd_ui_px(BLOOM_RADIUS_CTRL))))
+        {
+            lv_obj_t *ph = home_create_box(cover_box, 0, 0, cover_s, cover_s);
+            bloom_style_card_white(ph, BLOOM_RADIUS_CTRL);
+            lv_obj_remove_flag(ph, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_t *ic = icon_create(ph, &ui_icon_music, 0, 0);
+            lv_obj_set_size(ic, epd_ui_px(wide ? 44 : 36), epd_ui_px(wide ? 44 : 36));
+            lv_image_set_inner_align(ic, LV_IMAGE_ALIGN_CONTAIN);
+            lv_obj_center(ic);
+        }
+
+        int btn_s = epd_ui_touch(56);
+        int btn_gap = epd_ui_px(4);
+        int right_w = 3 * btn_s + 2 * btn_gap;
+        int bx = w - gpad - right_w;
+        if (bx < gpad + cover_s + epd_ui_px(12))
+        {
+            btn_s = epd_ui_touch(48);
+            right_w = 3 * btn_s + 2 * btn_gap;
+            bx = w - gpad - right_w;
+        }
+        const lv_image_dsc_t *micons[3] = {
+            &ui_icon_previous,
+            (has_m && m.playing) ? &ui_icon_pause : &ui_icon_play,
+            &ui_icon_next
+        };
+        const epd_media_command_t mcmds[3] = {EPD_MEDIA_PREVIOUS, EPD_MEDIA_PLAY, EPD_MEDIA_NEXT};
+        bool lg_direct = !home->edit_mode && home->moving_idx < 0;
+        for (unsigned b = 0; b < 3; ++b)
+        {
+            lv_obj_t *bt = home_create_box(card, bx + (int)b * (btn_s + btn_gap), (card_h - btn_s) / 2, btn_s, btn_s);
+            lv_obj_set_style_bg_opa(bt, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_bg_color(bt, BLOOM_COLOR_SURFACE_MID, LV_STATE_PRESSED);
+            lv_obj_set_style_bg_opa(bt, LV_OPA_COVER, LV_STATE_PRESSED);
+            lv_obj_set_style_radius(bt, epd_ui_px(BLOOM_RADIUS_CTRL), 0);
+            if (lg_direct)
+            {
+                lv_obj_add_flag(bt, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_add_event_cb(bt, home_media_large_click, LV_EVENT_SHORT_CLICKED, (void *)(uintptr_t)mcmds[b]);
+            }
+            else
+            {
+                lv_obj_remove_flag(bt, LV_OBJ_FLAG_CLICKABLE);
+            }
+            lv_obj_t *ic = icon_create(bt, micons[b], 0, 0);
+            lv_obj_set_size(ic, epd_ui_px(wide ? 36 : 32), epd_ui_px(wide ? 36 : 32));
+            lv_image_set_inner_align(ic, LV_IMAGE_ALIGN_CONTAIN);
+            lv_obj_center(ic);
+        }
+
+        if (!wide) return;
+
+        int tx = gpad + cover_s + epd_ui_px(16);
+        int tw = LV_MAX(epd_ui_px(80), bx - tx - epd_ui_px(12));
+        const char *mtitle = (has_m && m.title[0]) ? m.title :
+                             ((has_snap && snap.title[0]) ? snap.title :
+                              (entry ? entry->name : it->app_id));
+        const char *martist = (has_m && m.artist[0]) ? m.artist :
+                              ((has_snap && snap.secondary[0]) ? snap.secondary : epd_get_str(home_widget_tap_open));
+        int ty = (card_h - (body_f->line_height + epd_ui_px(8) + cap_f->line_height)) / 2;
+        lv_obj_t *t1 = label_create(card, mtitle, tx, ty, tw, body_f);
+        lv_obj_set_style_text_color(t1, BLOOM_COLOR_INK, 0);
+        lv_obj_remove_flag(t1, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t *t2 = label_create(card, martist, tx, ty + body_f->line_height + epd_ui_px(8), tw, cap_f);
+        lv_obj_set_style_text_color(t2, BLOOM_COLOR_INK_SUB, 0);
+        lv_obj_remove_flag(t2, LV_OBJ_FLAG_CLICKABLE);
+        return;
+    }
+
     /* Progress Template (Books Now-Reading Hero 4x1 / 4x2) */
     if (tpl == EPD_WIDGET_TPL_PROGRESS)
     {
@@ -1742,67 +1921,9 @@ static void home_render_widget_tile(home_state_t *home, unsigned item_idx,
         lv_obj_set_style_bg_opa(cover_box, LV_OPA_TRANSP, 0);
         lv_obj_remove_flag(cover_box, LV_OBJ_FLAG_CLICKABLE);
 
-        bool drew_canvas = false;
-        if (has_snap && (snap.flags & EPD_WIDGET_FLAG_HAS_THUMB) &&
-            home->tracked_canvas_count < HOME_MAX_TRACKED_CANVAS)
-        {
-            uint8_t *px = NULL;
-            uint16_t cw = 0, ch = 0;
-            if (epd_widget_read_canvas(it->app_id, it->widget_id, &px, &cw, &ch))
-            {
-                uint32_t stride = lv_draw_buf_width_to_stride(cw, LV_COLOR_FORMAT_L8);
-                if (stride < cw) stride = cw;
-                size_t data_size = (size_t)stride * (size_t)ch;
-                size_t align = 32u;
-#if defined(LV_DRAW_BUF_ALIGN) && (LV_DRAW_BUF_ALIGN > 32)
-                align = (size_t)LV_DRAW_BUF_ALIGN;
-#endif
-                uint8_t *raw = epd_app_alloc(data_size + align - 1u, EPD_APP_PSRAM);
-                if (raw)
-                {
-                    uint8_t *aligned = (uint8_t *)(((uintptr_t)raw + align - 1u) & ~(uintptr_t)(align - 1u));
-                    if (stride == cw)
-                        memcpy(aligned, px, data_size);
-                    else
-                    {
-                        for (uint16_t row = 0; row < ch; ++row)
-                        {
-                            memcpy(aligned + (size_t)row * stride, px + (size_t)row * cw, cw);
-                            memset(aligned + (size_t)row * stride + cw, 0, stride - cw);
-                        }
-                    }
-#ifdef PSRAM_CACHE_WB
-                    mpu_dcache_clean(aligned, data_size);
-#endif
-                    epd_app_free(px);
-                    home_canvas_slot_t *cs = &home->tracked_canvases[home->tracked_canvas_count++];
-                    memset(cs, 0, sizeof(*cs));
-                    cs->pixels = raw;
-                    cs->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-                    cs->dsc.header.cf = LV_COLOR_FORMAT_L8;
-                    cs->dsc.header.w = cw;
-                    cs->dsc.header.h = ch;
-                    cs->dsc.header.stride = stride;
-                    cs->dsc.data_size = (uint32_t)data_size;
-                    cs->dsc.data = aligned;
-                    cs->img = lv_image_create(cover_box);
-                    epd_obj_init(cs->img);
-                    lv_obj_set_size(cs->img, thumb_w, thumb_h);
-                    lv_image_set_src(cs->img, &cs->dsc);
-                    lv_image_set_inner_align(cs->img, LV_IMAGE_ALIGN_COVER);
-                    lv_obj_set_style_radius(cs->img, epd_ui_px(8), 0);
-                    lv_obj_set_style_clip_corner(cs->img, true, 0);
-                    lv_obj_set_style_border_width(cs->img, 1, 0);
-                    lv_obj_set_style_border_color(cs->img, BLOOM_COLOR_BORDER_CRISP, 0);
-                    lv_obj_remove_flag(cs->img, LV_OBJ_FLAG_CLICKABLE);
-                    drew_canvas = true;
-                }
-                else
-                {
-                    epd_app_free(px);
-                }
-            }
-        }
+        bool drew_canvas = has_snap && (snap.flags & EPD_WIDGET_FLAG_HAS_THUMB) &&
+                           home_widget_canvas(home, cover_box, it->app_id, it->widget_id,
+                                              thumb_w, thumb_h, epd_ui_px(8));
         if (!drew_canvas)
             lv_obj_add_event_cb(cover_box, draw_book_emblem, LV_EVENT_DRAW_MAIN, NULL);
 

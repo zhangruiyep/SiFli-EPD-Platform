@@ -480,16 +480,105 @@ static int parse_queue(char (*queue)[MUSICOL_SONG_ID_MAX], const cJSON *root)
     return filled;
 }
 
-/* 配置文件只在 UI 线程首次访问时读取一次；损坏或不存在时沿用默认歌单。 */
+/* 预置歌单：标题固定，首屏不必再为拿名称多发一次请求。 */
+typedef struct
+{
+    uint32_t id;
+    const char *name;
+} musicol_preset_t;
+
+static const musicol_preset_t s_presets[] = {
+    {2819914042u, "一周日语上新"},
+    {3778678u, "热歌榜"},
+    {19723756u, "飙升榜"},
+    {3001890046u, "VOCALOID榜"},
+};
+
+/* 配置记录 v2：选中歌单 + 用户新增的歌单（ID 与标题）。 */
+typedef struct
+{
+    uint32_t selected_id;
+    uint32_t custom_count;
+    uint32_t custom_id[MUSICOL_PLAYLIST_CUSTOM_MAX];
+    char custom_name[MUSICOL_PLAYLIST_CUSTOM_MAX][MUSICOL_TEXT_MAX];
+} musicol_config_t;
+
+static musicol_config_t s_config;
+
+/* 配置里的标题可能没有 NUL 结尾（旧数据或损坏），按上限截断拷贝。 */
+static void config_name_copy(char *dst, const char *src)
+{
+    size_t len = 0;
+    while (len + 1 < MUSICOL_TEXT_MAX && src[len]) ++len;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+static bool preset_contains(uint32_t id)
+{
+    for (int i = 0; i < MUSICOL_PLAYLIST_PRESET_COUNT; ++i)
+        if (s_presets[i].id == id) return true;
+    return false;
+}
+
+static bool custom_contains(uint32_t id)
+{
+    for (uint32_t i = 0; i < s_config.custom_count; ++i)
+        if (s_config.custom_id[i] == id) return true;
+    return false;
+}
+
+static bool config_save(void)
+{
+    char path[STORAGE_PATH_MAX];
+    if (!storage_app_path(path, sizeof(path), "musicol", STORAGE_APP_DATA, "config.bin"))
+        return false;
+    return storage_record_save(path, MUSICOL_CONFIG_MAGIC, MUSICOL_CONFIG_VERSION, &s_config,
+                               sizeof(s_config));
+}
+
+/* 配置文件只在 UI 线程首次访问时读取一次；损坏或不存在时沿用默认歌单。
+ * v1 记录版本不匹配，直接按默认配置处理。 */
 static void config_load(void)
 {
     if (s_config_loaded) return;
     s_config_loaded = true;
+    memset(&s_config, 0, sizeof(s_config));
+    s_config.selected_id = MUSICOL_PLAYLIST_ID;
+
     char path[STORAGE_PATH_MAX];
-    uint32_t id = 0;
+    musicol_config_t stored;
     if (!storage_app_path(path, sizeof(path), "musicol", STORAGE_APP_DATA, "config.bin")) return;
-    if (!storage_record_load(path, MUSICOL_CONFIG_MAGIC, MUSICOL_CONFIG_VERSION, &id, sizeof(id))) return;
-    if (id != 0) s_playlist_id = id;
+    if (!storage_record_load(path, MUSICOL_CONFIG_MAGIC, MUSICOL_CONFIG_VERSION, &stored,
+                             sizeof(stored)))
+        return;
+
+    uint32_t count = stored.custom_count;
+    if (count > MUSICOL_PLAYLIST_CUSTOM_MAX) count = MUSICOL_PLAYLIST_CUSTOM_MAX;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        uint32_t id = stored.custom_id[i];
+        if (id == 0 || preset_contains(id) || custom_contains(id)) continue;
+        uint32_t index = s_config.custom_count++;
+        s_config.custom_id[index] = id;
+        config_name_copy(s_config.custom_name[index], stored.custom_name[i]);
+    }
+    if (stored.selected_id != 0
+        && (preset_contains(stored.selected_id) || custom_contains(stored.selected_id)))
+        s_config.selected_id = stored.selected_id;
+    s_playlist_id = s_config.selected_id;
+}
+
+/* 切换歌单：作废展示页与在途页状态，播放队列保留到新页发布，避免新增
+ * 失败时打断正在播放的歌。 */
+static void page_invalidate(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    s_meta_total = 0;
+    s_published_offset = -1;
+    s_status = MUSICOL_PLAYLIST_IDLE;
+    s_page_revision++;
+    rt_hw_interrupt_enable(level);
 }
 
 uint32_t musicol_playlist_id(void)
@@ -497,25 +586,86 @@ uint32_t musicol_playlist_id(void)
     return s_playlist_id;
 }
 
-bool musicol_playlist_id_set(uint32_t id)
+int musicol_playlist_choice_count(void)
+{
+    config_load();
+    return MUSICOL_PLAYLIST_PRESET_COUNT + (int)s_config.custom_count;
+}
+
+bool musicol_playlist_choice(int index, uint32_t *id, const char **name)
+{
+    config_load();
+    if (index < 0) return false;
+    if (index < MUSICOL_PLAYLIST_PRESET_COUNT)
+    {
+        if (id) *id = s_presets[index].id;
+        if (name) *name = s_presets[index].name;
+        return true;
+    }
+    index -= MUSICOL_PLAYLIST_PRESET_COUNT;
+    if ((uint32_t)index >= s_config.custom_count) return false;
+    if (id) *id = s_config.custom_id[index];
+    if (name) *name = s_config.custom_name[index];
+    return true;
+}
+
+bool musicol_playlist_contains(uint32_t id)
+{
+    config_load();
+    return id != 0 && (preset_contains(id) || custom_contains(id));
+}
+
+int musicol_playlist_custom_count(void)
+{
+    config_load();
+    return (int)s_config.custom_count;
+}
+
+void musicol_playlist_preview(uint32_t id)
+{
+    if (id == 0) return;
+    config_load();
+    s_playlist_id = id;
+    page_invalidate();
+}
+
+bool musicol_playlist_select(uint32_t id)
 {
     if (id == 0) return false;
-    s_config_loaded = true;
+    config_load();
     s_playlist_id = id;
-    /* 旧数据全部失效：队列清空、已发布页作废。即使重复确认同一个 ID，
-     * 也会因为失去去重依据而重新请求第 0 页。 */
-    rt_base_t level = rt_hw_interrupt_disable();
-    s_queue_count = 0;
-    s_queue_id = 0;
-    s_meta_total = 0;
-    s_published_offset = -1;
-    s_status = MUSICOL_PLAYLIST_IDLE;
-    s_page_revision++;
-    rt_hw_interrupt_enable(level);
-    char path[STORAGE_PATH_MAX];
-    if (!storage_app_path(path, sizeof(path), "musicol", STORAGE_APP_DATA, "config.bin"))
-        return false;
-    return storage_record_save(path, MUSICOL_CONFIG_MAGIC, MUSICOL_CONFIG_VERSION, &id, sizeof(id));
+    s_config.selected_id = id;
+    page_invalidate();
+    return config_save();
+}
+
+bool musicol_playlist_sync(uint32_t id, const char *name)
+{
+    if (id == 0) return false;
+    config_load();
+    bool known = preset_contains(id) || custom_contains(id);
+    if (!known)
+    {
+        if (s_config.custom_count >= MUSICOL_PLAYLIST_CUSTOM_MAX) return false;
+        uint32_t index = s_config.custom_count++;
+        s_config.custom_id[index] = id;
+        s_config.custom_name[index][0] = '\0';
+    }
+    for (uint32_t i = 0; i < s_config.custom_count; ++i)
+    {
+        if (s_config.custom_id[i] != id) continue;
+        if (name && name[0])
+        {
+            size_t len = strlen(name);
+            if (len >= MUSICOL_TEXT_MAX) len = MUSICOL_TEXT_MAX - 1;
+            memcpy(s_config.custom_name[i], name, len);
+            s_config.custom_name[i][len] = '\0';
+        }
+    }
+    s_playlist_id = id;
+    s_config.selected_id = id;
+    config_save();
+    return true;
 }
 
 int musicol_playlist_count(void)

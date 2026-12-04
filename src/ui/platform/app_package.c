@@ -216,6 +216,7 @@ static uint8_t widget_template_code(const char *name)
     if (!strcmp(name, "media")) return 3u;
     if (!strcmp(name, "actions")) return 4u;
     if (!strcmp(name, "canvas")) return 5u;
+    if (!strcmp(name, "media_large")) return 6u;
     return 0u; /* metric */
 }
 

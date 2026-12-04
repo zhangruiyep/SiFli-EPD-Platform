@@ -99,9 +99,13 @@ void musicol_text_filter(char *text, size_t capacity, const char *source,
 #define MUSICOL_QUEUE_MAX 500
 /* 展示页双槽：UI 持有的那一页在下一次加载时不会被覆盖。 */
 #define MUSICOL_PAGE_SLOTS 2
-/* 歌单 ID 配置文件的记录头，magic "MSC1"。 */
+/* 歌单 ID 配置文件的记录头，magic "MSC1"；v2 起保存选中歌单与自定义歌单。 */
 #define MUSICOL_CONFIG_MAGIC 0x4d534331u
-#define MUSICOL_CONFIG_VERSION 1u
+#define MUSICOL_CONFIG_VERSION 2u
+/* 预置歌单数量与用户最多可新增的歌单数量。 */
+#define MUSICOL_PLAYLIST_PRESET_COUNT 4
+#define MUSICOL_PLAYLIST_CUSTOM_MAX 3
+#define MUSICOL_PLAYLIST_CHOICE_MAX (MUSICOL_PLAYLIST_PRESET_COUNT + MUSICOL_PLAYLIST_CUSTOM_MAX)
 /* 单页 JSON 上限。实测 9 首曲目 + 50 个 trackIds 约 31 KB；500 首的歌单
  * 仅 trackIds 就有约 30 KB，因此不能按一页曲目数估算。 */
 #define MUSICOL_PAGE_BODY_LIMIT 131072
@@ -244,6 +248,9 @@ bool musicol_command(int command);
 bool musicol_command_play_index(int index);
 bool musicol_command_prev(void);
 bool musicol_command_next(void);
+/* 桌面/控制中心按钮命令泵。取流阻塞在 HTTP 引擎里时由 stream_cancelled 反复
+ * 调用，保证播放中也能响应暂停/切歌。只在服务线程调用。 */
+void musicol_media_poll(void);
 /* 打开歌单列表子页（UI 线程）。 */
 void musicol_list_open(void);
 /* 一轮自动跳过已把整张歌单都试过一遍；UI 线程取走（一次性）后返回列表页。 */
@@ -266,8 +273,21 @@ void musicol_cover_load(musicol_track_t *track, const char *url);
 void musicol_playlist_open(void);
 /* 当前生效的歌单 ID。 */
 uint32_t musicol_playlist_id(void);
-/* UI 线程：保存 ID 并触发第 0 页重载；返回 false 表示配置写盘失败（内存中仍生效）。 */
-bool musicol_playlist_id_set(uint32_t id);
+/* 可选歌单：预置 3 个加用户新增（最多 3 个），index 从 0 开始。
+ * name 指向配置内部存储，下次配置变化前有效。 */
+int musicol_playlist_choice_count(void);
+bool musicol_playlist_choice(int index, uint32_t *id, const char **name);
+/* id 是否已在可选列表中（预置或已新增）。 */
+bool musicol_playlist_contains(uint32_t id);
+/* 用户新增的歌单数量。 */
+int musicol_playlist_custom_count(void);
+/* 只切换内存中的歌单并作废展示页，不写配置；用于新增前预加载，
+ * 加载失败时可用 preview(previous) 回退，不影响已保存的配置。 */
+void musicol_playlist_preview(uint32_t id);
+/* 选中已有歌单并保存。 */
+bool musicol_playlist_select(uint32_t id);
+/* 新增或更新一个自定义歌单并保存；列表已满返回 false（内存中也不切换）。 */
+bool musicol_playlist_sync(uint32_t id, const char *name);
 
 /* 请求一页；与已发布页或在途请求的 offset/count/id 相同则返回 false（去重）。
  * 任意线程可调用，内部只改请求槽并唤醒 worker。 */

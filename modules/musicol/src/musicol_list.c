@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* 歌单列表子页：顶部输入歌单 ID，中间按页展示曲目，底部翻页。
+/* 歌单列表子页：顶部用下拉框选择歌单，中间按页展示曲目，底部翻页。
  * 每页条数按内容区高度计算，分页请求由独立 worker 完成；本页只读展示页，
- * 翻页不影响正在播放的歌曲。歌单 ID 确认后保存并立即重载第 0 页。 */
+ * 翻页不影响正在播放的歌曲。新增歌单先预加载，成功后才写入配置。 */
 #include "musicol_internal.h"
 #include "musicol_icons.h"
 
@@ -16,12 +16,20 @@
 #define MUSICOL_PAGER_BTN_H 44
 #define MUSICOL_PAGER_MID_W 120
 #define MUSICOL_PAGER_GAP 12
-#define MUSICOL_ID_LABEL_W 120
+/* 顶部歌单选择行：标签宽、选择器内边距、右侧新增按钮宽。 */
+#define MUSICOL_ID_LABEL_W 96
+#define MUSICOL_SELECTOR_PAD 12
+#define MUSICOL_ADD_BTN_W 56
+/* 新增歌单弹窗：卡片内边距与最大宽度。 */
+#define MUSICOL_DIALOG_PAD 24
+#define MUSICOL_DIALOG_MAX_W 560
 
 typedef struct
 {
     lv_obj_t *screen, *back, *title;
-    lv_obj_t *id_label, *input, *keyboard;
+    lv_obj_t *id_label, *selector, *selector_text, *selector_arrow, *add_button;
+    lv_obj_t *dialog, *dialog_back, *dialog_card, *dialog_title, *dialog_input, *dialog_notice;
+    lv_obj_t *keyboard;
     lv_obj_t *rows[MUSICOL_LIST_ROWS_MAX];
     lv_obj_t *markers[MUSICOL_LIST_ROWS_MAX];
     lv_obj_t *titles[MUSICOL_LIST_ROWS_MAX];
@@ -34,54 +42,115 @@ typedef struct
     uint32_t shown_revision;
     uint32_t shown_playlist_id;
     int shown_index;
+    /* 新增歌单的预加载状态：pending_add_id 为等待确认的 ID，
+     * pending_prev_id 用于加载失败时回退到原歌单。 */
+    uint32_t pending_add_id;
+    uint32_t pending_prev_id;
     uint32_t locale_revision, scale_revision;
 } musicol_list_page_t;
 
 static void refresh(musicol_list_page_t *page);
+static void notice_show(musicol_list_page_t *page, const char *text);
+static void dialog_layout(musicol_list_page_t *page);
+static void dialog_close(musicol_list_page_t *page);
 static void keyboard_event(lv_event_t *event);
 
-static void keyboard_box(musicol_list_page_t *page)
+/* 选择器标题：始终显示歌单标题而不是 ID；预加载新歌单期间显示「加载中」。 */
+static void selector_text_sync(musicol_list_page_t *page)
 {
-    if (!page->keyboard) return;
-    lv_area_t area;
-    epd_ui_content_area(page->screen, &area);
-    int width = area.x2 - area.x1 + 1, height = area.y2 - area.y1 + 1;
-    int keyboard_height = LV_MIN(epd_keyboard_preferred_height(page->keyboard), height);
-    lv_obj_set_pos(page->keyboard, area.x1, area.y2 + 1 - keyboard_height);
-    lv_obj_set_size(page->keyboard, width, keyboard_height);
-}
-
-/* 输入框关闭时显示当前生效的歌单 ID；打开键盘时清空，否则 10 位上限会让
- * 新输入被键盘静默丢弃，用户也看不到自己输入的数字。 */
-static void input_sync(musicol_list_page_t *page)
-{
-    char text[MUSICOL_ID_MAX_DIGITS + 1];
-    rt_snprintf(text, sizeof(text), "%u", (unsigned)musicol_playlist_id());
-    lv_textarea_set_text(page->input, text);
-}
-
-static void keyboard_show(musicol_list_page_t *page)
-{
-    bool hidden = !page->keyboard || lv_obj_has_flag(page->keyboard, LV_OBJ_FLAG_HIDDEN);
-    if (!page->keyboard)
+    uint32_t current = musicol_playlist_id();
+    const char *title = NULL;
+    int count = musicol_playlist_choice_count();
+    for (int i = 0; i < count; ++i)
     {
-        const epd_keyboard_config_t config = {
-            .mode = EPD_KEYBOARD_NUMBER, .chinese = false, .voice = false
-        };
-        page->keyboard = epd_keyboard_create(page->screen, page->input, &config);
-        if (!page->keyboard) return;
-        lv_obj_add_event_cb(page->keyboard, keyboard_event, LV_EVENT_READY, page);
-        lv_obj_add_event_cb(page->keyboard, keyboard_event, LV_EVENT_CANCEL, page);
+        uint32_t id = 0;
+        const char *name = NULL;
+        if (!musicol_playlist_choice(i, &id, &name)) continue;
+        if (id != current) continue;
+        title = name;
+        break;
     }
-    /* 只在键盘刚弹出时清空；键盘已打开时再点输入框只是移动光标。 */
-    if (hidden) lv_textarea_set_text(page->input, "");
-    keyboard_box(page);
-    lv_obj_remove_flag(page->keyboard, LV_OBJ_FLAG_HIDDEN);
+    if (!title)
+        title = page->pending_add_id == current ? epd_get_str(musicol_loading)
+                                                : epd_get_str(musicol_playlist);
+    char text[MUSICOL_TEXT_MAX];
+    musicol_text_filter(text, sizeof(text), title, epd_app_font_role(EPD_FONT_BODY));
+    epd_app_text(page->selector_text, text);
 }
 
-static void keyboard_hide(musicol_list_page_t *page)
+/* 选项顺序与 musicol_playlist_choice() 的 index 一致，选中项按当前歌单定位。 */
+static void selector_sync(musicol_list_page_t *page)
 {
-    if (page->keyboard) lv_obj_add_flag(page->keyboard, LV_OBJ_FLAG_HIDDEN);
+    char options[MUSICOL_PLAYLIST_CHOICE_MAX * (MUSICOL_TEXT_MAX + 1)];
+    size_t used = 0;
+    int selected = 0;
+    uint32_t current = musicol_playlist_id();
+    int count = musicol_playlist_choice_count();
+    for (int i = 0; i < count; ++i)
+    {
+        uint32_t id = 0;
+        const char *name = NULL;
+        if (!musicol_playlist_choice(i, &id, &name)) continue;
+        char filtered[MUSICOL_TEXT_MAX];
+        musicol_text_filter(filtered, sizeof(filtered), name,
+                            epd_app_font_role(EPD_FONT_BODY));
+        size_t len = strlen(filtered);
+        if (used > 0) options[used++] = '\n';
+        if (used + len >= sizeof(options)) len = sizeof(options) - 1 - used;
+        memcpy(options + used, filtered, len);
+        used += len;
+        options[used] = '\0';
+        if (id == current) selected = i;
+    }
+    lv_dropdown_set_options(page->selector,
+                            used > 0 ? options : epd_get_str(musicol_playlist));
+    lv_dropdown_set_selected(page->selector, (uint16_t)selected);
+    selector_text_sync(page);
+}
+
+/* 弹出列表在 READY 时包在主屏里，这里统一套用白底灰边、正文大字，
+ * 并让选中行以浅灰底高亮。 */
+static void selector_ready(lv_event_t *event)
+{
+    lv_obj_t *dropdown = lv_event_get_target_obj(event);
+    lv_obj_t *list = lv_obj_get_child_by_type(lv_obj_get_screen(dropdown), 0,
+                                              &lv_dropdownlist_class);
+    if (!list) return;
+    lv_obj_set_style_bg_color(list, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(list, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(list, 1, 0);
+    lv_obj_set_style_border_color(list, lv_color_hex(0x666666), 0);
+    lv_obj_set_style_radius(list, epd_ui_px(8), 0);
+    lv_obj_set_style_shadow_width(list, 0, 0);
+    lv_obj_set_style_pad_left(list, epd_ui_px(16), 0);
+    lv_obj_set_style_pad_right(list, epd_ui_px(16), 0);
+    lv_obj_set_style_pad_top(list, epd_ui_px(8), 0);
+    lv_obj_set_style_pad_bottom(list, epd_ui_px(8), 0);
+    lv_obj_set_style_text_color(list, lv_color_black(), 0);
+    lv_obj_set_style_text_font(list, epd_app_font_role(EPD_FONT_BODY), 0);
+    lv_obj_set_style_bg_color(list, lv_color_hex(0xEEEEEE), LV_PART_SELECTED);
+    lv_obj_set_style_bg_opa(list, LV_OPA_COVER, LV_PART_SELECTED);
+    lv_obj_set_style_text_color(list, lv_color_black(), LV_PART_SELECTED);
+}
+
+static void selector_changed(lv_event_t *event)
+{
+    musicol_list_page_t *page = lv_event_get_user_data(event);
+    if (!page || page->pending_add_id) return;
+    int index = (int)lv_dropdown_get_selected(page->selector);
+    uint32_t id = 0;
+    const char *name = NULL;
+    if (!musicol_playlist_choice(index, &id, &name)) return;
+    if (id == musicol_playlist_id())
+    {
+        selector_text_sync(page);
+        return;
+    }
+    musicol_playlist_select(id);
+    musicol_command_playlist_changed();
+    page->page = 0;
+    musicol_page_request(0, page->rows_max);
+    refresh(page);
 }
 
 static void layout(musicol_list_page_t *page)
@@ -102,19 +171,36 @@ static void layout(musicol_list_page_t *page)
     lv_obj_set_size(page->title, area.x2 + 1 - title_x,
                     lv_font_get_line_height(title_font) + gap);
 
-    /* 顶部歌单 ID 输入行：标签 + 数字输入框。 */
-    int input_h = epd_ui_touch(56);
+    /* 顶部歌单选择行：标签 + 下拉选择器 + 新增按钮。 */
+    int row_h = epd_ui_touch(56);
     int label_w = epd_ui_px(MUSICOL_ID_LABEL_W);
-    int input_x = area.x1 + label_w + epd_ui_px(8);
-    lv_obj_set_pos(page->id_label, area.x1, area.y1 + (input_h - body_line) / 2);
+    int add_w = epd_ui_touch(MUSICOL_ADD_BTN_W);
+    int inner_gap = epd_ui_px(8);
+    int selector_x = area.x1 + label_w + inner_gap;
+    int selector_w = LV_MAX(epd_ui_px(120), area.x2 + 1 - selector_x - add_w - inner_gap);
+    lv_obj_set_pos(page->id_label, area.x1, area.y1 + (row_h - body_line) / 2);
     lv_obj_set_size(page->id_label, label_w, body_line);
-    lv_obj_set_pos(page->input, input_x, area.y1);
-    lv_obj_set_size(page->input, area.x2 + 1 - input_x, input_h);
-    lv_obj_set_style_pad_top(page->input, LV_MAX(0, (input_h - body_line) / 2), 0);
+    lv_obj_set_pos(page->selector, selector_x, area.y1);
+    lv_obj_set_size(page->selector, selector_w, row_h);
+    /* 可见描边提示此处可点击；圆角与弹出列表保持一致且随缩放更新。 */
+    lv_obj_set_style_border_width(page->selector, epd_ui_px(1), 0);
+    lv_obj_set_style_border_color(page->selector, lv_color_hex(0x666666), 0);
+    lv_obj_set_style_radius(page->selector, epd_ui_px(8), 0);
+    lv_obj_set_pos(page->add_button, area.x2 + 1 - add_w, area.y1);
+    lv_obj_set_size(page->add_button, add_w, row_h);
+
+    int arrow_w = epd_ui_px(20);
+    int text_x = selector_x + epd_ui_px(MUSICOL_SELECTOR_PAD);
+    int text_w = LV_MAX(0, selector_w - epd_ui_px(MUSICOL_SELECTOR_PAD) * 2 - arrow_w);
+    lv_obj_set_pos(page->selector_text, text_x, area.y1 + (row_h - body_line) / 2);
+    lv_obj_set_size(page->selector_text, text_w, body_line);
+    int arrow_x = selector_x + selector_w - epd_ui_px(MUSICOL_SELECTOR_PAD) - arrow_w;
+    lv_obj_set_pos(page->selector_arrow, arrow_x, area.y1 + (row_h - small_line) / 2);
+    lv_obj_set_size(page->selector_arrow, arrow_w, small_line);
 
     /* 底部翻页条固定，剩余高度按行高均分；行数上限按物理行数截断。 */
     int pager_h = epd_ui_touch(76);
-    int rows_top = area.y1 + input_h + gap;
+    int rows_top = area.y1 + row_h + gap;
     int pager_y = area.y1 + height - pager_h;
     int rows_height = LV_MAX(0, pager_y - gap - rows_top);
     int row_height = body_line + small_line + epd_ui_px(14);
@@ -125,8 +211,8 @@ static void layout(musicol_list_page_t *page)
 
     const lv_image_dsc_t *marker = musicol_icon(MUSICOL_ICON_PLAY, epd_ui_scale_percent());
     int marker_w = marker->header.w;
-    int text_x = epd_ui_px(8) + marker_w + epd_ui_px(8);
-    int text_w = LV_MAX(0, width - text_x - epd_ui_px(8));
+    int row_text_x = epd_ui_px(8) + marker_w + epd_ui_px(8);
+    int row_text_w = LV_MAX(0, width - row_text_x - epd_ui_px(8));
     for (int i = 0; i < MUSICOL_LIST_ROWS_MAX; ++i)
     {
         lv_obj_t *row = page->rows[i];
@@ -135,10 +221,10 @@ static void layout(musicol_list_page_t *page)
         lv_obj_set_pos(page->markers[i], epd_ui_px(8), (row_height - marker->header.h) / 2);
         lv_image_set_src(page->markers[i], marker);
         lv_obj_set_size(page->markers[i], marker_w, marker->header.h);
-        lv_obj_set_pos(page->titles[i], text_x, epd_ui_px(4));
-        lv_obj_set_size(page->titles[i], text_w, body_line);
-        lv_obj_set_pos(page->artists[i], text_x, epd_ui_px(4) + body_line);
-        lv_obj_set_size(page->artists[i], text_w, small_line);
+        lv_obj_set_pos(page->titles[i], row_text_x, epd_ui_px(4));
+        lv_obj_set_size(page->titles[i], row_text_w, body_line);
+        lv_obj_set_pos(page->artists[i], row_text_x, epd_ui_px(4) + body_line);
+        lv_obj_set_size(page->artists[i], row_text_w, small_line);
         if (i >= rows) lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
     }
 
@@ -165,7 +251,7 @@ static void layout(musicol_list_page_t *page)
                    pager_y + (pager_h - small_line) / 2);
     lv_obj_set_size(page->pager, mid_w, small_line);
 
-    keyboard_box(page);
+    dialog_layout(page);
     page->scale_revision = epd_ui_scale_revision();
 }
 
@@ -239,9 +325,9 @@ static void notice_timeout(lv_timer_t *timer)
     lv_timer_pause(timer);
 }
 
-static void notice_show(musicol_list_page_t *page)
+static void notice_show(musicol_list_page_t *page, const char *text)
 {
-    epd_app_text(page->notice, epd_get_str(musicol_id_invalid));
+    epd_app_text(page->notice, text);
     lv_obj_remove_flag(page->notice, LV_OBJ_FLAG_HIDDEN);
     if (page->notice_timer)
     {
@@ -250,44 +336,206 @@ static void notice_show(musicol_list_page_t *page)
     }
 }
 
-/* 确认输入：合法则保存并重新加载第 0 页；非法只提示，不改动当前歌单。 */
-static void id_commit(musicol_list_page_t *page)
+/* 关闭新增弹窗：键盘是弹窗的子对象，随弹窗一起删除。 */
+static void dialog_close(musicol_list_page_t *page)
 {
-    uint32_t id = 0;
-    if (!parse_id(lv_textarea_get_text(page->input), &id))
+    page->keyboard = NULL;
+    if (page->dialog) lv_obj_delete(page->dialog);
+    page->dialog = NULL;
+    page->dialog_back = NULL;
+    page->dialog_card = NULL;
+    page->dialog_title = NULL;
+    page->dialog_input = NULL;
+    page->dialog_notice = NULL;
+}
+
+static void dialog_back_clicked(lv_event_t *event)
+{
+    musicol_list_page_t *page = lv_event_get_user_data(event);
+    if (page) dialog_close(page);
+}
+
+/* 弹窗尺寸与键盘位置随缩放、语言变化重新计算。 */
+static void dialog_layout(musicol_list_page_t *page)
+{
+    if (!page->dialog) return;
+    lv_area_t area;
+    epd_ui_content_area(page->screen, &area);
+    int width = area.x2 - area.x1 + 1, height = area.y2 - area.y1 + 1;
+    lv_obj_set_pos(page->dialog, 0, 0);
+    lv_obj_set_size(page->dialog, lv_obj_get_width(page->screen),
+                    lv_obj_get_height(page->screen));
+
+    int pad = epd_ui_px(MUSICOL_DIALOG_PAD);
+    int gap = epd_ui_px(16);
+    int body_line = lv_font_get_line_height(epd_app_font_role(EPD_FONT_BODY));
+    int small_line = lv_font_get_line_height(epd_app_font_role(EPD_FONT_SMALL));
+    int input_h = epd_ui_touch(56);
+    int card_w = LV_MIN(width, epd_ui_px(MUSICOL_DIALOG_MAX_W));
+    int card_h = pad + body_line + gap + input_h + small_line + pad;
+    int card_x = area.x1 + (width - card_w) / 2;
+    lv_obj_set_pos(page->dialog_card, card_x, area.y1);
+    lv_obj_set_size(page->dialog_card, card_w, card_h);
+    lv_obj_set_pos(page->dialog_title, pad, pad);
+    lv_obj_set_size(page->dialog_title, card_w - 2 * pad, body_line);
+    lv_obj_set_pos(page->dialog_input, pad, pad + body_line + gap);
+    lv_obj_set_size(page->dialog_input, card_w - 2 * pad, input_h);
+    lv_obj_set_style_pad_top(page->dialog_input, LV_MAX(0, (input_h - body_line) / 2), 0);
+    lv_obj_set_pos(page->dialog_notice, pad, pad + body_line + gap + input_h);
+    lv_obj_set_size(page->dialog_notice, card_w - 2 * pad, small_line);
+    if (page->dialog_back)
+        epd_app_back_button_layout(page->dialog_back, epd_ui_px(24),
+            epd_ui_px(81) + lv_font_get_line_height(epd_app_font_role(EPD_FONT_TITLE)) / 2);
+
+    if (!page->keyboard) return;
+    int keyboard_height = LV_MIN(epd_keyboard_preferred_height(page->keyboard), height);
+    lv_obj_set_pos(page->keyboard, area.x1, area.y2 + 1 - keyboard_height);
+    lv_obj_set_size(page->keyboard, width, keyboard_height);
+}
+
+/* 弹出新增歌单弹窗：标题 + 数字输入框 + 数字键盘。
+ * 自定义歌单已满时不弹窗，直接提示上限。 */
+static void dialog_open(musicol_list_page_t *page)
+{
+    if (page->dialog || page->pending_add_id) return;
+    if (musicol_playlist_custom_count() >= MUSICOL_PLAYLIST_CUSTOM_MAX)
     {
-        notice_show(page);
+        notice_show(page, epd_get_str(musicol_playlist_full));
         return;
     }
-    keyboard_hide(page);
-    musicol_playlist_id_set(id);
-    input_sync(page);
-    musicol_command_playlist_changed();
+
+    lv_obj_t *overlay = epd_app_panel(lv_layer_top(), 0, 0, 0, 0);
+    if (!overlay) return;
+    page->dialog = overlay;
+    lv_obj_set_style_bg_color(overlay, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(overlay, 0, 0);
+    lv_obj_set_style_radius(overlay, 0, 0);
+    lv_obj_set_style_pad_all(overlay, 0, 0);
+    lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+    epd_app_input_group(overlay);
+    page->dialog_back = epd_app_back_button_cb(overlay, dialog_back_clicked, page);
+
+    page->dialog_card = epd_app_panel(overlay, 0, 0, 0, 0);
+    lv_obj_remove_flag(page->dialog_card, LV_OBJ_FLAG_SCROLLABLE);
+    page->dialog_title = epd_app_label(page->dialog_card, epd_get_str(musicol_playlist_id_hint),
+                                       0, 0, 0, epd_app_font_role(EPD_FONT_BODY));
+    page->dialog_input = lv_textarea_create(page->dialog_card);
+    epd_app_object_init(page->dialog_input);
+    lv_obj_set_style_bg_color(page->dialog_input, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(page->dialog_input, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(page->dialog_input, 1, 0);
+    lv_obj_set_style_border_color(page->dialog_input, lv_color_hex(0x666666), 0);
+    lv_obj_set_style_text_color(page->dialog_input, lv_color_black(), 0);
+    lv_obj_set_style_text_font(page->dialog_input, epd_app_font_role(EPD_FONT_BODY), 0);
+    lv_obj_set_style_pad_left(page->dialog_input, epd_ui_px(12), 0);
+    lv_obj_set_style_anim_duration(page->dialog_input, 0, 0);
+    lv_obj_set_style_anim_duration(page->dialog_input, 0, LV_PART_CURSOR);
+    lv_obj_set_style_bg_opa(page->dialog_input, LV_OPA_TRANSP, LV_PART_CURSOR);
+    lv_obj_set_style_border_width(page->dialog_input, 0, LV_PART_CURSOR);
+    lv_obj_set_style_shadow_width(page->dialog_input, 0, LV_PART_CURSOR);
+    lv_textarea_set_one_line(page->dialog_input, true);
+    lv_textarea_set_max_length(page->dialog_input, MUSICOL_ID_MAX_DIGITS);
+    lv_textarea_set_accepted_chars(page->dialog_input, "0123456789");
+    lv_textarea_set_placeholder_text(page->dialog_input,
+        epd_get_str(musicol_playlist_id_hint));
+
+    page->dialog_notice = epd_app_label(page->dialog_card, "", 0, 0, 0,
+                                        epd_app_font_role(EPD_FONT_SMALL));
+    lv_obj_add_flag(page->dialog_notice, LV_OBJ_FLAG_HIDDEN);
+
+    const epd_keyboard_config_t config = {
+        .mode = EPD_KEYBOARD_NUMBER, .chinese = false, .voice = false
+    };
+    page->keyboard = epd_keyboard_create(overlay, page->dialog_input, &config);
+    if (page->keyboard)
+    {
+        lv_obj_add_event_cb(page->keyboard, keyboard_event, LV_EVENT_READY, page);
+        lv_obj_add_event_cb(page->keyboard, keyboard_event, LV_EVENT_CANCEL, page);
+    }
+    dialog_layout(page);
+}
+
+/* 确认新增：已在列表里的直接切换；新 ID 先预加载，确认有效后才写入配置。 */
+static void dialog_submit(musicol_list_page_t *page)
+{
+    uint32_t id = 0;
+    if (!parse_id(lv_textarea_get_text(page->dialog_input), &id))
+    {
+        epd_app_text(page->dialog_notice, epd_get_str(musicol_id_invalid));
+        lv_obj_remove_flag(page->dialog_notice, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    uint32_t previous = musicol_playlist_id();
+    dialog_close(page);
+    if (musicol_playlist_contains(id))
+    {
+        if (id != previous)
+        {
+            musicol_playlist_select(id);
+            musicol_command_playlist_changed();
+            page->page = 0;
+            musicol_page_request(0, page->rows_max);
+        }
+        refresh(page);
+        return;
+    }
+    if (musicol_playlist_custom_count() >= MUSICOL_PLAYLIST_CUSTOM_MAX)
+    {
+        notice_show(page, epd_get_str(musicol_playlist_full));
+        return;
+    }
+    page->pending_add_id = id;
+    page->pending_prev_id = previous;
+    musicol_playlist_preview(id);
     page->page = 0;
     musicol_page_request(0, page->rows_max);
     refresh(page);
-}
-
-static void input_clicked(lv_event_t *event)
-{
-    musicol_list_page_t *page = lv_event_get_user_data(event);
-    if (page) keyboard_show(page);
 }
 
 static void keyboard_event(lv_event_t *event)
 {
     musicol_list_page_t *page = lv_event_get_user_data(event);
     if (!page) return;
-    if (lv_event_get_code(event) == LV_EVENT_READY)
-    {
-        id_commit(page);
-    }
-    else
-    {
-        keyboard_hide(page);
-        input_sync(page);
-    }
+    if (lv_event_get_code(event) == LV_EVENT_READY) dialog_submit(page);
+    else dialog_close(page);
 }
+
+static void add_clicked(lv_event_t *event)
+{
+    musicol_list_page_t *page = lv_event_get_user_data(event);
+    if (page) dialog_open(page);
+}
+
+/* 预加载结果：成功则记入配置并保持选中；无效则回退原歌单。 */
+static void pending_check(musicol_list_page_t *page)
+{
+    int status = MUSICOL_PLAYLIST_IDLE;
+    const musicol_page_data_t *data = musicol_page_get(&status);
+    if (status == MUSICOL_PLAYLIST_READY && data && data->playlist_id == page->pending_add_id)
+    {
+        uint32_t id = page->pending_add_id;
+        page->pending_add_id = 0;
+        page->pending_prev_id = 0;
+        if (!musicol_playlist_sync(id, data->name))
+        {
+            notice_show(page, epd_get_str(musicol_playlist_full));
+            return;
+        }
+        musicol_command_playlist_changed();
+        return;
+    }
+    if (status != MUSICOL_PLAYLIST_INVALID) return;
+    uint32_t previous = page->pending_prev_id;
+    page->pending_add_id = 0;
+    page->pending_prev_id = 0;
+    musicol_playlist_preview(previous);
+    page->page = 0;
+    musicol_page_request(0, page->rows_max);
+    notice_show(page, epd_get_str(musicol_id_invalid));
+}
+
 
 /* 行按钮只留触摸区域：透明、无边框，文字与图标作为子对象。 */
 static lv_obj_t *row_create(lv_obj_t *screen, void *data)
@@ -338,32 +586,40 @@ static void page_create(musicol_list_page_t *page)
     page->title = epd_app_label(screen, "", 0, 0, 0, epd_app_font_role(EPD_FONT_TITLE));
     lv_label_set_long_mode(page->title, LV_LABEL_LONG_DOT);
 
-    /* 歌单 ID 输入框：数字键盘、单行、最多 10 位。 */
-    page->id_label = epd_app_label(screen, epd_get_str(musicol_playlist_id), 0, 0, 0,
+    /* 顶部歌单选择：标签 + 下拉选择器（自绘标题）+ 新增按钮。 */
+    page->id_label = epd_app_label(screen, epd_get_str(musicol_playlist), 0, 0, 0,
                                    epd_app_font_role(EPD_FONT_BODY));
-    page->input = lv_textarea_create(screen);
-    epd_app_object_init(page->input);
-    lv_obj_set_style_bg_color(page->input, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(page->input, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(page->input, 1, 0);
-    lv_obj_set_style_border_color(page->input, lv_color_hex(0x666666), 0);
-    lv_obj_set_style_text_color(page->input, lv_color_black(), 0);
-    lv_obj_set_style_text_font(page->input, epd_app_font_role(EPD_FONT_BODY), 0);
-    lv_obj_set_style_pad_left(page->input, epd_ui_px(12), 0);
-    lv_obj_set_style_anim_duration(page->input, 0, 0);
-    lv_obj_set_style_anim_duration(page->input, 0, LV_PART_CURSOR);
-    lv_obj_set_style_bg_opa(page->input, LV_OPA_TRANSP, LV_PART_CURSOR);
-    lv_obj_set_style_border_width(page->input, 0, LV_PART_CURSOR);
-    lv_obj_set_style_shadow_width(page->input, 0, LV_PART_CURSOR);
-    lv_textarea_set_one_line(page->input, true);
-    lv_textarea_set_max_length(page->input, MUSICOL_ID_MAX_DIGITS);
-    lv_textarea_set_accepted_chars(page->input, "0123456789");
-    lv_textarea_set_placeholder_text(page->input,
-        epd_get_str(musicol_playlist_id_hint));
-    char text[MUSICOL_ID_MAX_DIGITS + 1];
-    rt_snprintf(text, sizeof(text), "%u", (unsigned)musicol_playlist_id());
-    lv_textarea_set_text(page->input, text);
-    lv_obj_add_event_cb(page->input, input_clicked, LV_EVENT_CLICKED, page);
+    page->selector = lv_dropdown_create(screen);
+    epd_app_object_init(page->selector);
+    lv_obj_set_style_bg_opa(page->selector, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(page->selector, 0, 0);
+    lv_obj_set_style_shadow_width(page->selector, 0, 0);
+    lv_obj_set_style_radius(page->selector, 0, 0);
+    lv_obj_set_style_pad_all(page->selector, 0, 0);
+    lv_obj_set_style_text_color(page->selector, lv_color_white(), 0);
+    lv_obj_set_style_text_color(page->selector, lv_color_white(), LV_PART_INDICATOR);
+    lv_obj_set_style_outline_width(page->selector, 0, LV_STATE_FOCUSED);
+    lv_dropdown_set_options(page->selector, epd_get_str(musicol_playlist));
+    lv_obj_add_event_cb(page->selector, selector_ready, LV_EVENT_READY, page);
+    lv_obj_add_event_cb(page->selector, selector_changed, LV_EVENT_VALUE_CHANGED, page);
+    page->selector_text = epd_app_label(screen, "", 0, 0, 0,
+                                        epd_app_font_role(EPD_FONT_BODY));
+    lv_label_set_long_mode(page->selector_text, LV_LABEL_LONG_DOT);
+    page->selector_arrow = epd_app_label(screen, "v", 0, 0, 0,
+                                         epd_app_font_role(EPD_FONT_SMALL));
+    lv_obj_set_style_text_align(page->selector_arrow, LV_TEXT_ALIGN_RIGHT, 0);
+    page->add_button = epd_app_button(screen, 0, 0, 0, 0, "+", add_clicked, page);
+    lv_obj_set_style_text_font(lv_obj_get_child(page->add_button, 0),
+                               epd_app_font_role(EPD_FONT_BODY), 0);
+
+    page->dialog = NULL;
+    page->dialog_back = NULL;
+    page->dialog_card = NULL;
+    page->dialog_title = NULL;
+    page->dialog_input = NULL;
+    page->dialog_notice = NULL;
+    page->pending_add_id = 0;
+    page->pending_prev_id = 0;
 
     const lv_font_t *small = epd_app_font_role(EPD_FONT_SMALL);
     for (int i = 0; i < MUSICOL_LIST_ROWS_MAX; ++i)
@@ -417,6 +673,7 @@ static bool page_current(const musicol_page_data_t *data, int status, int offset
 
 static void refresh(musicol_list_page_t *page)
 {
+    if (page->pending_add_id) pending_check(page);
     musicol_snapshot_t snapshot;
     musicol_snapshot_get(&snapshot);
     int status = MUSICOL_PLAYLIST_IDLE;
@@ -452,7 +709,7 @@ static void refresh(musicol_list_page_t *page)
     epd_app_text(page->title, name);
     epd_app_text(lv_obj_get_child(page->previous, 0), "<");
     epd_app_text(lv_obj_get_child(page->next, 0), ">");
-    epd_app_text(page->id_label, epd_get_str(musicol_playlist_id));
+    selector_sync(page);
 
     char pager[32];
     if (total > 0) rt_snprintf(pager, sizeof(pager), "%u / %u", (unsigned)(page->page + 1),
@@ -519,7 +776,7 @@ static void refresh(musicol_list_page_t *page)
         {
             /* 歌单不存在：提示一次「歌单 ID 无效」，不自动重试同一个 ID。 */
             lv_obj_add_flag(page->status, LV_OBJ_FLAG_HIDDEN);
-            notice_show(page);
+            notice_show(page, epd_get_str(musicol_id_invalid));
         }
         else
         {
@@ -573,6 +830,7 @@ static void list_message(gui_app_msg_type_t message, void *parameter)
     }
     else if (message == GUI_APP_MSG_ONSTOP)
     {
+        dialog_close(page);
         if (page->timer) lv_timer_delete(page->timer);
         page->timer = NULL;
         if (page->notice_timer) lv_timer_delete(page->notice_timer);

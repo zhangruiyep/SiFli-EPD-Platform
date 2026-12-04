@@ -328,6 +328,17 @@ void ui_home_layout_init_preset(ui_home_layout_t *layout,
         append_item(layout, &bk);
     }
 
+    /* 3b. Row 2: musicol 4x1 Now-Playing Widget */
+    if (catalog_has(catalog_ids, catalog_count, "musicol"))
+    {
+        ui_home_item_t ml = {
+            .kind = UI_HOME_ITEM_WIDGET, .page = 0, .col = 0, .row = 2, .span_x = 4, .span_y = 1
+        };
+        strcpy(ml.app_id, "musicol");
+        strcpy(ml.widget_id, "player");
+        append_item(layout, &ml);
+    }
+
     /* 4. Rows 2..4 & overflow pages: Remaining installed apps in clean priority order */
     ui_home_layout_reconcile(layout, catalog_ids, catalog_count);
 }

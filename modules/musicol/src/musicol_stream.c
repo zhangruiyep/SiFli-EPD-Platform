@@ -30,6 +30,9 @@ bool stream_header(void *user, const char *name, const char *value)
 bool stream_cancelled(void *user)
 {
     (void)user;
+    /* HTTP 引擎在等数据时会反复调用这里：顺便收一次桌面/控制中心按钮命令，
+     * 否则整首歌阻塞在取流里，暂停和切歌要等到本次取流结束才生效。 */
+    musicol_media_poll();
     return musicol_cancelled();
 }
 
@@ -42,6 +45,7 @@ epd_http_stream_action_t stream_body(void *user, const unsigned char *data,
     {
         stream->first_tick = rt_tick_get();
     }
+    musicol_media_poll();
     if (musicol_cancelled()) return EPD_HTTP_STREAM_CANCEL;
     if (stream->response->status != (stream->resuming ? 206 : 200))
     {
@@ -59,6 +63,7 @@ epd_http_stream_action_t stream_body(void *user, const unsigned char *data,
     size_t offset = 0;
     while (offset < size)
     {
+        musicol_media_poll();
         if (musicol_cancelled()) return EPD_HTTP_STREAM_CANCEL;
         /* 暂停：本块还没写任何字节时直接结束本次请求。这样不丢数据，
          * received 停在 ring 的写入进度上，恢复后从该位置续传。若已经写了
