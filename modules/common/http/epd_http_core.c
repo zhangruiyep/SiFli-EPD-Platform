@@ -1054,9 +1054,11 @@ bool epd_http_core_perform(http_reader_t *reader, char **body, size_t *used, boo
     reader->tls = epd_app_alloc(sizeof(*reader->tls), EPD_APP_PSRAM);
     if (!reader->tls) { fail(reader, "tls-session-alloc", -RT_ENOMEM); goto finish; }
     memset(reader->tls, 0, sizeof(*reader->tls));
-    reader->response->stage = "tls-init";
+    /* 明文（80 端口）不走 TLS，阶段名单独标记，避免日志里的 tls-init
+     * 被误读成“明文请求也在做 TLS 握手”。 */
+    reader->response->stage = reader->plain ? "plain-init" : "tls-init";
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
-    connection_mark(&diag, 0, "tls-init");
+    connection_mark(&diag, 0, reader->plain ? "plain-init" : "tls-init");
 #endif
     reader->response->detail = mbedtls_client_init(reader->tls, "epd-http", 8);
 #if defined(EPD_INPUT_TEST_ENABLED) && EPD_INPUT_TEST_ENABLED
