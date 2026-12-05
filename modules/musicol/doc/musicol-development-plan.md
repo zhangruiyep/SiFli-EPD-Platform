@@ -3,7 +3,7 @@
 > 2026-11-30 精简重写：只保留现状、已确认结论与下一步。已完成阶段的交付细节、试错过程与历史日志已删除。
 > 2026-12-02 更新：R6/R7 已实现并推送 `origin/dev`（最新 `db41be9`），均待真机验收。
 > 2026-12-03 更新：完成进入页面预取与三态占位、停止按钮改音量弹层（5 秒无操作关闭）、播放页状态栏恢复、调试打印精简、版权声明；已推送 `origin/dev`（最新 `f872719`）。同日确认 R6/R7 按当前状态收尾，不再单独验收。
-> 2026-12-05 更新：架构评审完成，优化清单见第 11 节；本轮修复 A3（配置异步落盘）、A1（分页请求队列）、A2（等待期泵媒体命令）、B5（拆出输出适配层）与 B4（公共头按层拆分）。
+> 2026-12-05 更新：架构评审完成，优化清单见第 11 节；本轮修复 A3（配置异步落盘）、A1（分页请求队列）、A2（等待期泵媒体命令）、B5（拆出输出适配层）、B4（公共头按层拆分）与 B6（拆出歌单配置层）。
 > 节点状态标记：`待确认` → `已确认` → `开发中` → `待验收` → `完成`。
 
 ## 0. 当前状态（新会话先读本节）
@@ -161,6 +161,7 @@ R4 在起播前一次性取歌曲详情、LRC 歌词、封面与歌单：曲目�
 | `musicol_player.c` | ring 生命周期与 `mp3ctrl_open_ringbuffer/play/close` |
 | `musicol_api.h` / `musicol_meta.h` / `musicol_ui.h` / `musicol_internal.h` | 分层头：跨线程契约与快照、元数据/歌单、UI 页面、流式内部声明（B4） |
 | `musicol_meta.c` | 歌曲详情/LRC 歌词/封面地址预取，歌单元信息、分页请求与解析（cJSON 走 PSRAM 分配器） |
+| `musicol_playlist_config.c` | 选中歌单、预置/自定义歌单列表、配置加载与异步落盘 |
 | `musicol_cover.c` | 封面缩略图下载、硬件 JPEGD 解码、EPIC 抖动成 L8 |
 | `musicol_ui.c` | 播放页：只读快照、发命令、单步刷新、垂直音量弹层 |
 | `musicol_list.c` | 歌单列表子页：歌单标题下拉选择 + 「+」新增 ID 弹窗、按页请求/渲染、WiFi 风格翻页条、当前曲标记、选曲命令（R6 新增，R8 扩展） |
@@ -413,7 +414,8 @@ sftool -p COM17 -c SF32LB57 -m nor write_flash "bootloader\bootloader.bin@0x1201
 | 适配 | `musicol_output.c` (165) | 桌面小工具快照/封面、控制中心媒体会话、媒体按钮泵 | `musicol_output_bind/sync/track_changed/media_pump`、`musicol_media_poll` |
 | 数据 | `musicol_stream.c` (118) | 流式回调、水位背压、Range 续传 | `resolve_redirect/fetch_head/stream_url/start_playback` |
 | 数据 | `musicol_player.c` (47) | ring 与解码器生命周期 | `media_start_playback/media_finish_playback` |
-| 数据 | `musicol_meta.c` (约 810) | 预取、JSON、分页 worker、播放队列、歌单配置 | `musicol_page_*`、`musicol_playlist_*`、`musicol_track_load/free` |
+| 数据 | `musicol_meta.c` (736) | 预取、JSON、分页 worker、播放队列 | `musicol_page_*`、`musicol_track_load/free` |
+| 数据 | `musicol_playlist_config.c` (225) | 选中歌单、预置/自定义列表、配置读写 | `musicol_playlist_*`、`musicol_config_load/flush` |
 | 数据 | `musicol_cover.c` (185) | 封面下载 → JPEGD → EPIC 抖动 → L8 | `musicol_cover_load` |
 | 适配 | `musicol_http.c` (180) | 302 解析、首段/续传请求构造 | `musicol_https_get` |
 | 适配 | `musicol_util.c` | URL/UTF-8/时间/文本过滤 | 纯函数 |
@@ -430,13 +432,13 @@ sftool -p COM17 -c SF32LB57 -m nor write_flash "bootloader\bootloader.bin@0x1201
 | A3 | `musicol_playlist_select/sync` 在 UI 线程同步 `config_save()`（`storage_record_save`），点击可能卡顿 | UI 线程只在关中断区内写 `s_save_record` 快照并置 `s_save_pending`，再发 `MUSICOL_CMD_SAVE_CONFIG` 唤醒服务线程；由 `musicol_config_flush()` 落盘，服务退出时补一次；命令未送达时回退同步写。`preview` 仍不写盘 |
 | B5 | `musicol_service.c` 混合状态机、快照、媒体会话与 widget 输出 | 新增 `musicol_output.c`：`widget_*`/`media_*`/`copy_text` 全部迁出，服务线程通过 `musicol_output_bind/sync/track_changed` 调用；service.c 由 938 行降到 832 行 |
 | B4 | `musicol_internal.h` 是全量公共头，结构体/常量/函数对全部 .c 可见 | 拆成 `musicol_api.h`（状态/命令/快照/输出适配等跨线程契约）、`musicol_meta.h`（歌曲/页面类型、歌单/分页/配置）、`musicol_ui.h`（页面结构与 UI 入口）；`musicol_internal.h` 只保留取流常量、URL/stream/probe 与播放器声明。各 .c 改为按需包含，`musicol.c` 只依赖 `musicol_ui.h`，元数据实现只依赖 `musicol_meta.h` |
+| B6 | `musicol_meta.c` 兼做网络、JSON、分页 worker、队列与歌单配置持久化（15+ 文件级静态变量） | 新增 `musicol_playlist_config.c`：配置结构、预置表、`config_*` 与 choice/contains/preview/select/sync 全部迁出；分页缓存通过 `musicol_meta_internal.h` 暴露 `musicol_page_invalidate()`，meta.c 通过 `musicol_config_load()` 初始化选中 ID。meta.c 951 → 736 行 |
 | C9 | 注释漂移：`internal.h` 写“预置 3 个”（实际 4 个）；`musicol.c` 模块清单缺 meta/list/cover/icons | 已同步 |
 
 ### 11.3 待办（按建议顺序）
 
 | 编号 | 问题 | 建议 |
 | --- | --- | --- |
-| B6 | `musicol_meta.c` 兼做网络、JSON、分页 worker、队列与歌单配置持久化（15+ 文件级静态变量） | 拆 `musicol_playlist_config.c`（`config_*` 与 choice/select/sync） |
 | C7 | 服务线程调 `epd_ui_px()` 决定封面像素，数据层反向依赖 UI 缩放 | 由 UI 在 `PREPARE` 命令里带 `cover_px` |
 | C8 | `fetch_head`/`stream_url` 各写一份 Range/Header 与 `cdn_url_stale` 判断 | 抽一个建请求/判定的小函数 |
 | C10 | `musicol_icons.c` 4492 行常量常驻 `.rodata` | 需要省 flash 时再评估独立资源或压缩 |
