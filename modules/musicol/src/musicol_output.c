@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* 输出适配：桌面小工具（快照/封面）与桌面、控制中心共用的媒体会话。
  * 只由绑定后的服务线程调用，显示内容取自服务发布的快照。 */
-#include "musicol_internal.h"
+#include "musicol_api.h"
+#include "musicol_meta.h"
+
+#include <audio_server.h>
 
 #include "platform/epd_system.h"
 

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* 网易云元数据预取：歌曲详情、LRC 歌词与歌单。全部在播放开始前完成，
  * 播放过程中不再发起任何 HTTP 请求。 */
-#include "musicol_internal.h"
+#include "musicol_meta.h"
 
 #include <cJSON.h>
 

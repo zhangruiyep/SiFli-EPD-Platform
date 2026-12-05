@@ -5,7 +5,7 @@
  * musicol_cover.c（封面）、musicol_util.c（工具）、musicol_ui.c（播放页）、
  * musicol_list.c（歌单页）、musicol_icons.c（图标资源）、
  * musicol_output.c（桌面小工具与媒体会话）。 */
-#include "musicol_internal.h"
+#include "musicol_ui.h"
 
 EPD_APP_DEFINE("musicol");
 

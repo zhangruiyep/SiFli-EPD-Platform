@@ -3,7 +3,8 @@
  * 布局参照 music 应用的正在播放页：顶部封面与曲目信息，中间歌词，
  * 底部进度与控制。数据来自服务预取的快照：曲目/封面/歌词按快照更新，
  * 歌词只在行变化时刷新；列表按钮打开歌单子页，上一曲/下一曲按当前下标切歌。 */
-#include "musicol_internal.h"
+#include "musicol_ui.h"
+#include "musicol_meta.h"
 #include "musicol_icons.h"
 #include "platform/epd_sound.h"
 

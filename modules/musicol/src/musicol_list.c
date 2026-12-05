@@ -2,7 +2,8 @@
 /* 歌单列表子页：顶部用下拉框选择歌单，中间按页展示曲目，底部翻页。
  * 每页条数按内容区高度计算，分页请求由独立 worker 完成；本页只读展示页，
  * 翻页不影响正在播放的歌曲。新增歌单先预加载，成功后才写入配置。 */
-#include "musicol_internal.h"
+#include "musicol_ui.h"
+#include "musicol_meta.h"
 #include "musicol_icons.h"
 
 #include "platform/epd_keyboard.h"

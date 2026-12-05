@@ -2,6 +2,8 @@
 /* 播放服务：单线程持有全部播放状态，UI 只通过命令队列与快照交互。
  * 线程内的网络/解码调用保持同步；DNS 由 HTTP 核心在连接前解析一次。 */
 #include "musicol_internal.h"
+#include "musicol_meta.h"
+#include "musicol_ui.h"
 
 #include "platform/epd_system.h"
 
