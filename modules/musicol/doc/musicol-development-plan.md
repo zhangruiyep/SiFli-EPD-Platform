@@ -3,13 +3,14 @@
 > 2026-11-30 精简重写：只保留现状、已确认结论与下一步。已完成阶段的交付细节、试错过程与历史日志已删除。
 > 2026-12-02 更新：R6/R7 已实现并推送 `origin/dev`（最新 `db41be9`），均待真机验收。
 > 2026-12-03 更新：完成进入页面预取与三态占位、停止按钮改音量弹层（5 秒无操作关闭）、播放页状态栏恢复、调试打印精简、版权声明；已推送 `origin/dev`（最新 `f872719`）。同日确认 R6/R7 按当前状态收尾，不再单独验收。
+> 2026-12-05 更新：架构评审完成，优化清单见第 11 节；本轮修复 A1（分页请求队列）与 A2（等待期泵媒体命令）。
 > 节点状态标记：`待确认` → `已确认` → `开发中` → `待验收` → `完成`。
 
 ## 0. 当前状态（新会话先读本节）
 
 ### 0.1 仓库
 
-- 工作分支 `dev`，已与 `origin/dev` 同步（最新 `f872719 fix(musicol): 播放页声明系统头，恢复状态栏显示`）。
+- 工作分支 `dev`，已与 `origin/dev` 同步（最新 `eb959f1 feat(musicol): 桌面媒体小工具与后台播放`）。
 - 已推送的关键提交：
   - `bb5a8ae` 平台支撑：`epd_http*` 明文流式、`src/platform/mp3_ringbuffer.{c,h}`、`epd_audio.c` 导出、`proj.conf`、`ui_settings.c`（休眠默认 5 分钟）
   - `58f260a` `modules/musicol/` 应用 + `doc/musicol-spec.md`
@@ -21,10 +22,11 @@
   - `5860eae` 停止按钮改音量按钮 + 垂直音量条（媒体音量、5 秒无操作自动关闭）
   - `438f34f` 版权与免责声明（`doc/musicol-legal-notice.md`）
   - `f872719` 播放页补 `epd_app_header()`，恢复系统状态栏
-- 子模块 `SiFli-SDK` 干净（构建会自动改 `mbedtls_228/ports/src/tls_certificate.c`，提交前已还原）。
-- 构建：`. .\SiFli-SDK\export.ps1 | Out-Null` 后执行
-  `python -m SCons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards APPS=musicol -j8`；
-  需要预装镜像时先删除 build 目录 `fs_root.bin`，再追加参数 `PREINSTALL=musicol STORAGE_IMAGE=1`（必须作为 SCons 参数，设成环境变量会生成 0 字节镜像），见第 10 节。
+- 子模块 `SiFli-SDK` 有构建自动改写的 `mbedtls_228/ports/src/tls_certificate.c`（CA 列表），不纳入仓库提交，保持子模块 dirty 即可。
+- 构建（默认预装 musicol + books）：
+  `. .\SiFli-SDK\export.ps1 | Out-Null` 后执行
+  `scons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards PREINSTALL=musicol,books STORAGE_IMAGE=1 -j8`；
+  需要预装镜像时必须先删除 build 目录 `fs_root.bin`（必须作为 SCons 参数，设成环境变量会生成 0 字节镜像），见第 10 节。
 - 烧录只用 COM17，地址以 build 目录 `uart_download.bat` 为准；连不通先与用户确认，**禁止试探其它端口**。
 
 ### 0.2 当前任务
@@ -103,7 +105,8 @@ P1、R2、R3、R4 均已完成并真机验证；R6（歌单前 20 首播放）�
 | UI-2 | 进入播放页预取 + 三态占位文案（正在获取/正在加载/暂无歌曲重试） | ✅ 已完成（`9b3919a`，真机确认） |
 | UI-3 | 停止按钮改音量按钮 + 垂直音量弹层（媒体音量、5 秒无操作关闭） | ✅ 已完成（`5860eae`，真机确认） |
 | UI-4 | 播放页恢复系统状态栏（`epd_app_header`） | ✅ 已完成（`f872719`，真机确认） |
-| R8 | 完整歌单分页展示、歌单选择/新增与持久化、WiFi 风格翻页条 | ✅ 已完成（真机确认分页与非法 ID 提示；歌单标题下拉与「+」弹窗改造后待真机复验） |
+| R8 | 完整歌单分页展示、歌单选择/新增与持久化、WiFi 风格翻页条 | ✅ 已完成（真机确认分页与非法 ID 提示；预置歌单 4 个含 VOCALOID榜 `3001890046`，自定义上限 3 个，下拉框已加边框） |
+| R10 | 桌面媒体小工具（`media_large` 模板，2x1/4x1）+ 后台播放 + 默认桌面 4x1 | ✅ 已完成（`eb959f1`，用户真机确认：三按钮控制、暂停图标切换、HOME 后继续播放、默认桌面显示 4x1），见 8.10 |
 
 R2 已完成：删除 musicol 自己的冗余 DNS 解析；去掉 warm-up 请求；CDN URL 整曲复用且失效时回退重走 302；
 起播改为「302 → 首段 `Range: bytes=0-24575`（拿总长 + 填 ring 开头）→ 开解码器 → `Range: bytes=24576-` 续传」，
@@ -140,7 +143,7 @@ R4 在起播前一次性取歌曲详情、LRC 歌词、封面与歌单：曲目�
 | 暂停 | 在块边界立即 COMPLETE 断连（HTTP 引擎无法挂起 socket），恢复按 `received` 发 Range 续传 |
 | UI 刷新 | 按歌词句刷新，不逐字、不做 300 ms 轮询、不主动 `lv_refresh`；歌词区 5 行，只有行变化时重写 |
 | 预取 | 歌词/封面/歌单在播放前取完，播放中零 HTTP；歌单只取元信息与第 0 页，其余页按展示需要分页请求 |
-| 歌单 | 默认 `2819914042`（原热歌榜 `3778678` 注释保留）；`trackIds` 为完整播放队列（上限 500）；第 0 页取 `tracks`，其余页按 id 批量 `/api/song/detail`；不做搜索/账号/整曲缓存 |
+| 歌单 | 预置 4 个：`2819914042` 一周日语上新（默认）、`3778678` 热歌榜、`19723756` 飙升榜、`3001890046` VOCALOID榜；用户最多新增 3 个自定义歌单（ID + 标题，掉电保存）；`trackIds` 为完整播放队列（上限 500）；第 0 页取 `tracks`，其余页按 id 批量 `/api/song/detail`；不做搜索/账号/整曲缓存 |
 | 封面 | 按显示像素请求 `imageView&thumbnail=WxH&type=jpg`（强制 JPEG），硬件 JPEGD → EPIC 4 级抖动 → L8 |
 | 布局 | 控件位置/尺寸全部由 `epd_ui_content_area()` + `epd_ui_px/epd_ui_touch` 计算，不写死屏幕坐标 |
 | 额度 | HTTP 侧保持明文 64 KiB / TLS 256 KiB + 8 KiB SRAM（`STREAM_WORK_SRAM` 是 DNS 的唯一额度来源） |
@@ -204,10 +207,14 @@ UI play → mq → worker
 | 暂停与 socket | HTTP 引擎没有挂起 socket 的能力：回调返回 CONTINUE 会继续 recv 把数据写进 ring，自旋等待又撞 idle-timeout。因此暂停只能在块边界 COMPLETE 断连，恢复按 `received` 续传；`received` 与 ring 写入进度一致，已验证位置不丢 |
 | 错误码分层 | `detail == -RT_ENOMEM` → MEMORY，`status != 0` → HTTP，否则 NETWORK；实现已就位，真机尚未触发失败场景 |
 | `cdn_url_stale` | `status==0` 且无字节时也会清 CDN 缓存，可能多一次 302，需复核 |
-| 明文请求日志 | 仍打印 `[http] tls-init`，容易误判 |
+| 明文请求日志 | 已修复：明文（80 端口）阶段名标记为 `plain-init`，不再打印 `tls-init` 误导为 TLS 异常 |
 | 常驻占用 | `background:true` 使模块约 31 KB + 栈 24 KB 开机常驻 |
 | 播放欠载 | 起播期 `gap=1681ms / err=11 / avail=6164` 已由 24 KiB 首段消除（`underruns=0`）；残余 `rx mon` 间隔仍可在长时间播放时观察 |
 | LVGL 内存 | `lv_draw_buf` / `tiny_ttf` 申请失败（14:40 日志），需单独排查 |
+| 后台播放 | `background:true` 且 `ONSTOP` 不再停播：离开播放页/切到其它应用后音乐继续；播放期禁锁屏定时器随页面销毁，后台播放时按系统设置正常锁屏，锁屏后是否持续播放未做长时验证 |
+| 桌面快照残留 | 控制中心发 STOP 或服务被回收后，桌面 widget 仍保留上次曲目封面与标题，点卡片按设计打开应用；若需清空，应在 IDLE 时补 `epd_widget_clear` |
+| widget 圆角绘制 | `clip_corner` 在 v9.4 会为上下圆角带各建一个 ARGB8888 图层，刷新时多一次内存峰值，与“LVGL 内存”一条一起观察 |
+| 媒体会话 | `media_sync` 仅在 CONNECTING/PLAYING/PAUSED 发布；服务未启动、空闲或已回收时桌面按钮走“无会话则打开应用”兜底，属预期行为 |
 | 调试设置 | `ui_settings.c` 休眠默认 5 分钟：用户确认保留，不改 |
 
 ## 8. R6 歌单播放（前 20 首，已实现并收尾）
@@ -341,10 +348,29 @@ UI play → mq → worker
 
 验收结果（2026-12-03，用户真机确认）：弹层位置/宽度/圆角边框/细轨道/圆点/百分比均符合预览；拖动实时改变媒体音量；5 秒无操作自动消失；状态栏恢复正常。
 
+### 8.10 R10 桌面媒体小工具与后台播放（`eb959f1`，已烧录）
+
+平台侧：
+
+- `epd_widget.h` 新增独立模板 `EPD_WIDGET_TPL_MEDIA_LARGE`，`app_package.c` 识别 `"media_large"`，不复用 MUSIC 的 `media`/`player`。
+- `home_widget_canvas()`：v9.4 的 `clip_corner` 只对“有子对象”的容器生成圆角遮罩，`lv_image` 自身无子节点、圆角裁不到像素，因此改为「透明圆角容器（`clip_corner`）+ 图片子对象 + 顶层 1px 描边」；musicol 封面半径用 `BLOOM_RADIUS_CTRL`（16），books 封面共用该路径。
+- `home_media_large_click()`：先 `lv_event_stop_bubbling()` 阻止冒泡到卡片（否则同一次点击会打开应用），再校验 `epd_media_read()` 的 `app_id == "musicol"` 后 `epd_media_send()`；无会话才回退 `home_launch_app("musicol")`。
+
+musicol 侧：
+
+- `app.json` 声明 `player` widget（`media_large`，`2x1` / `4x1`）。2x1 显示 88 封面 + 上一首/播放暂停/下一首；4x1 显示 112 封面 + 歌名/歌手 + 三按钮；无播放状态文字，状态体现在播放/暂停图标。canvas 96×96（L8），封面请求按 96 采样后最近邻缩放。
+- `musicol_service.c`：`widget_cover_publish()` 发布封面画布，`widget_snapshot_sync()` 发布标题/歌手/播放标志，`media_sync()` 发布/撤销媒体会话（能力含 PLAY/PAUSE/STOP，队列 >1 时含 PREV/NEXT）；三者在状态或曲目变化后经 `sync_outputs()` 统一刷新。
+- 命令泵：`media_pump()` 在服务主循环、HTTP `stream_cancelled()` 与 `stream_body()` 的 pacing/欠载自旋中执行，因此整曲取流阻塞时暂停/切歌也能生效；`epd_media_poll` 成功即持有 sleep hold，处理完立即 `epd_service_sleep_release`。
+- 后台播放：`musicol_ui.c` 的 `ONSTOP` 不再发 `MUSICOL_CMD_STOP`，仅关闭音量弹层并解除 UI 监听；应用声明 `background: true`，离开页面后服务线程继续播放并保持媒体会话，停止只由服务回收或用户主动停止触发。
+- 默认桌面：`ui_home_model.c` 预置布局在时钟、books 之后加入 musicol 4x1（第 2 行，`player`）；`HOME_LAYOUT_VERSION` 2→3，已有设备升级后布局重建一次。
+
+验收结果（2026-12-05，用户真机确认）：桌面 4x1 widget 默认出现；三按钮控制、暂停图标切换、HOME 手势回桌面后继续播放均正常；书籍与 MUSIC 原 widget 未受影响。
+
 ## 9. 节点与里程碑（简）
 
 - N0 通路：固定直链真机播放（已完成）；R5 连续播放已通过，R6 自动续播/首尾回绕已验证；R6/R7 已按当前状态收尾（2026-12-03 起不再单独验收）；R8 已完成并真机验证。
 - 2026-12-03 已完成的 UI 项：进入页面预取与三态占位、音量弹层（5 秒超时）、播放页状态栏恢复；均不影响 N1–N10 的节点划分，R6/R8 的列表交互已按最终实现回填。
+- 2026-12-04/05 R10：桌面 `media_large` 小工具（2x1/4x1）+ 后台播放 + 默认桌面 4x1，落在 N8（桌面/媒体互斥）与 N9（可交付）范围；已通过真机验收。
 - R6 歌单播放：落在 N1（歌单页面/数据入口）与 N4–N6（切歌/续播）范围内，完成后回填各节点状态。
 - N1–N10：页面/歌词/歌单/音质/缓存/媒体互斥等确认项，进入对应里程碑前逐项确认。
 - M1 通路成立（N0、N1）→ M2 数据可用（N2、N3）→ M3 播放可用（N4–N6）→ M4 交互完整（N7、N8）→ M5 可交付（N9、N10）。
@@ -355,10 +381,8 @@ UI play → mq → worker
 
 ```powershell
 . .\SiFli-SDK\export.ps1 | Out-Null
-# 仅编译应用
-python -m SCons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards APPS=musicol -j8
-# 生成预装镜像：先删除 build 目录下的 fs_root.bin，再追加 PREINSTALL/STORAGE_IMAGE
-python -m SCons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards APPS=musicol PREINSTALL=musicol STORAGE_IMAGE=1 -j8
+# 默认整包（预装 musicol + books）：生成预装镜像前先删除 build 目录下的 fs_root.bin
+scons -C project --board=sf32lb57-epd-gyd7n6_hcpu --board_search_path=../boards PREINSTALL=musicol,books STORAGE_IMAGE=1 -j8
 ```
 
 > `PREINSTALL` / `STORAGE_IMAGE` 是 SCons 参数，不能设成环境变量；删除 `fs_root.bin` 后重新构建，日志出现 `Files Total: 186.64 KB` 才表示镜像有效（0.00 KB 无效，烧录会丢应用）。
@@ -373,3 +397,45 @@ sftool -p COM17 -c SF32LB57 -m nor write_flash "bootloader\bootloader.bin@0x1201
 > 地址随固件体积变化，以 build 目录 `sftool_param.json` / `uart_download.bat` 为准；上面是 2026-12-02 验证过的值。
 
 日志：`D:\Program Files\Sifli_Trace_v2.3.2\log\窗口2_COM17_<时间>_ui.log`（时间戳形如 `11-30 14:39:09:699`，用 `Where-Object -match` 过滤）。
+
+## 11. 架构评审与优化清单（2026-12-05）
+
+### 11.1 模块与接口（现状）
+
+| 层 | 文件（约行数） | 职责 | 对外接口 |
+| --- | --- | --- | --- |
+| 入口 | `musicol.c` (14) | 应用定义、页面消息注册 | `app_main` |
+| UI | `musicol_ui.c` (723) | 播放页、歌词、播放控制、音量弹层 | 只发命令 + 读快照 |
+| UI | `musicol_list.c` (786) | 歌单页、翻页条、歌单选择/新增弹窗 | 页接口 + 歌单配置接口 + 命令 |
+| 服务 | `musicol_service.c` (约 890) | 单 worker、状态机、快照、跳过策略、媒体会话/widget 输出 | `musicol_command*`、`musicol_snapshot_get`、`musicol_cancelled/paused/media_poll/error_set` |
+| 数据 | `musicol_stream.c` (118) | 流式回调、水位背压、Range 续传 | `resolve_redirect/fetch_head/stream_url/start_playback` |
+| 数据 | `musicol_player.c` (47) | ring 与解码器生命周期 | `media_start_playback/media_finish_playback` |
+| 数据 | `musicol_meta.c` (约 810) | 预取、JSON、分页 worker、播放队列、歌单配置 | `musicol_page_*`、`musicol_playlist_*`、`musicol_track_load/free` |
+| 数据 | `musicol_cover.c` (185) | 封面下载 → JPEGD → EPIC 抖动 → L8 | `musicol_cover_load` |
+| 适配 | `musicol_http.c` (180) | 302 解析、首段/续传请求构造 | `musicol_https_get` |
+| 适配 | `musicol_util.c` | URL/UTF-8/时间/文本过滤 | 纯函数 |
+| 资源 | `musicol_icons.c` (4492) | 图标常量数组 | — |
+
+依赖方向单向：UI → 服务 → 数据 → 平台，UI 不直接访问 HTTP/解码器；跨线程共享数据用双槽 + revision 或关中断保护。
+
+### 11.2 本轮已修复
+
+| 编号 | 问题 | 处理 |
+| --- | --- | --- |
+| A1 | 分页请求只有一个槽：列表页翻页与服务起播（第 0 页）互相覆盖，起播侧最多空等 8 s 后退回固定测试曲 | `musicol_page_request()` 改为深度 4 的 FIFO（`s_requests`/`s_request_head`/`s_request_used`），入队前按 active/published/队列去重；换歌单时 `page_invalidate()` 清空队列 |
+| A2 | `musicol_playlist_wait()` 用 `mdelay(50)` 死等，期间不泵媒体命令，桌面 widget 按钮最长 8 s 无响应 | 等待逻辑移入服务线程 `playlist_wait()`，每 20 ms 调一次 `media_pump()`；删除 `musicol_playlist_wait()` 的声明与实现（唯一调用方就是服务线程） |
+| C9 | 注释漂移：`internal.h` 写“预置 3 个”（实际 4 个）；`musicol.c` 模块清单缺 meta/list/cover/icons | 已同步 |
+
+### 11.3 待办（按建议顺序）
+
+| 编号 | 问题 | 建议 |
+| --- | --- | --- |
+| A3 | `musicol_playlist_select/sync` 在 UI 线程同步 `config_save()`（`storage_record_save`），点击可能卡顿 | 置“配置脏”标志，由服务 worker 异步落盘；保留 `preview` 不写盘的语义 |
+| B5 | `musicol_service.c` 混合状态机、快照、媒体会话与 widget 输出，其中约 120 行是纯输出适配 | 拆 `musicol_output.c`（`widget_*`/`media_*`），服务核心降到 700 行内 |
+| B4 | `musicol_internal.h` 是全量公共头，结构体/常量/函数对全部 .c 可见 | 拆 `musicol_api.h`（跨线程契约）/`musicol_meta.h`/`musicol_ui.h` |
+| B6 | `musicol_meta.c` 兼做网络、JSON、分页 worker、队列与歌单配置持久化（15+ 文件级静态变量） | 拆 `musicol_playlist_config.c`（`config_*` 与 choice/select/sync） |
+| C7 | 服务线程调 `epd_ui_px()` 决定封面像素，数据层反向依赖 UI 缩放 | 由 UI 在 `PREPARE` 命令里带 `cover_px` |
+| C8 | `fetch_head`/`stream_url` 各写一份 Range/Header 与 `cdn_url_stale` 判断 | 抽一个建请求/判定的小函数 |
+| C10 | `musicol_icons.c` 4492 行常量常驻 `.rodata` | 需要省 flash 时再评估独立资源或压缩 |
+
+不建议改动：双槽 + revision、关中断保护、ring 按需初始化、平台 HTTP 源码随 dlmodule 各编译一份——这些是当前稳定性的来源，重构收益小于风险。

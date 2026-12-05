@@ -273,7 +273,7 @@ void musicol_cover_load(musicol_track_t *track, const char *url);
 void musicol_playlist_open(void);
 /* 当前生效的歌单 ID。 */
 uint32_t musicol_playlist_id(void);
-/* 可选歌单：预置 3 个加用户新增（最多 3 个），index 从 0 开始。
+/* 可选歌单：预置 4 个加用户新增（最多 3 个），index 从 0 开始。
  * name 指向配置内部存储，下次配置变化前有效。 */
 int musicol_playlist_choice_count(void);
 bool musicol_playlist_choice(int index, uint32_t *id, const char **name);
@@ -302,8 +302,6 @@ uint32_t musicol_page_revision(void);
  * 有效，调用方需立即拷贝。 */
 int musicol_playlist_count(void);
 const char *musicol_playlist_song_id(int index);
-/* 服务线程用：队列为空时发起第 0 页请求并等待，最多 timeout_ms。 */
-bool musicol_playlist_wait(int timeout_ms);
 /* 服务线程启动后可用，供 UI 线程启动分页 worker。 */
 epd_service_t *musicol_service_handle(void);
 /* 歌单 ID 已切换：服务线程停播并把播放下标归零。 */

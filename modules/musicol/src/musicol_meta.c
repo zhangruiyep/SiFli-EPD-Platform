@@ -17,11 +17,20 @@ static volatile uint32_t s_playlist_id = MUSICOL_PLAYLIST_ID;
 static bool s_config_loaded;
 static epd_service_t *volatile s_page_service;
 
-/* 在途请求槽：任意线程写入，worker 取走后置空。 */
-static volatile bool s_request_pending;
-static int s_request_offset;
-static int s_request_count;
-static uint32_t s_request_id;
+/* Pending page requests. The list page (any offset) and the service bootstrap
+ * (offset 0) are independent producers; a single slot let one overwrite the
+ * other, so keep a small FIFO. All fields are guarded by interrupts. */
+#define MUSICOL_PAGE_REQUESTS 4
+typedef struct
+{
+    int offset;
+    int count;
+    uint32_t id;
+} page_request_t;
+
+static page_request_t s_requests[MUSICOL_PAGE_REQUESTS];
+static uint8_t s_request_head;
+static uint8_t s_request_used;
 /* worker 已取走、正在执行的请求参数；LOADING 期间据此去重，避免 UI 每轮
  * 刷新都追加一条相同请求，让状态永远停在 LOADING。 */
 static volatile int s_active_offset;
@@ -576,6 +585,8 @@ static void page_invalidate(void)
     rt_base_t level = rt_hw_interrupt_disable();
     s_meta_total = 0;
     s_published_offset = -1;
+    s_request_head = 0;
+    s_request_used = 0;
     s_status = MUSICOL_PLAYLIST_IDLE;
     s_page_revision++;
     rt_hw_interrupt_enable(level);
@@ -807,17 +818,17 @@ static void page_run(epd_service_t *service)
 {
     while (!epd_service_cancelled(service))
     {
+        page_request_t request = {0};
         rt_base_t level = rt_hw_interrupt_disable();
-        bool pending = s_request_pending;
-        int offset = s_request_offset;
-        int count = s_request_count;
-        uint32_t id = s_request_id;
+        bool pending = s_request_used > 0;
         if (pending)
         {
-            s_request_pending = false;
-            s_active_offset = offset;
-            s_active_count = count;
-            s_active_id = id;
+            request = s_requests[s_request_head];
+            s_request_head = (uint8_t)((s_request_head + 1u) % MUSICOL_PAGE_REQUESTS);
+            s_request_used--;
+            s_active_offset = request.offset;
+            s_active_count = request.count;
+            s_active_id = request.id;
             s_status = MUSICOL_PLAYLIST_LOADING;
             s_page_revision++;
         }
@@ -827,7 +838,7 @@ static void page_run(epd_service_t *service)
             epd_service_wait(service, RT_WAITING_FOREVER);
             continue;
         }
-        page_load(service, id, offset, count);
+        page_load(service, request.id, request.offset, request.count);
     }
     s_page_service = NULL;
 }
@@ -846,19 +857,25 @@ bool musicol_page_request(int offset, int count)
     uint32_t id = s_playlist_id;
 
     rt_base_t level = rt_hw_interrupt_disable();
-    bool same_pending = s_request_pending && s_request_offset == offset && s_request_count == count
-        && s_request_id == id;
-    bool same_active = s_status == MUSICOL_PLAYLIST_LOADING && s_active_offset == offset
+    bool duplicate = s_status == MUSICOL_PLAYLIST_LOADING && s_active_offset == offset
         && s_active_count == count && s_active_id == id;
-    bool same_published = s_status == MUSICOL_PLAYLIST_READY && s_published_id == id
-        && s_published_offset == offset && s_published_count == count;
-    bool queued = false;
-    if (!same_pending && !same_active && !same_published)
+    if (!duplicate && s_status == MUSICOL_PLAYLIST_READY && s_published_id == id
+        && s_published_offset == offset && s_published_count == count)
+        duplicate = true;
+    for (uint8_t i = 0; !duplicate && i < s_request_used; ++i)
     {
-        s_request_offset = offset;
-        s_request_count = count;
-        s_request_id = id;
-        s_request_pending = true;
+        const page_request_t *queued =
+            &s_requests[(s_request_head + i) % MUSICOL_PAGE_REQUESTS];
+        duplicate = queued->offset == offset && queued->count == count && queued->id == id;
+    }
+    bool queued = false;
+    if (!duplicate && s_request_used < MUSICOL_PAGE_REQUESTS)
+    {
+        uint8_t slot = (uint8_t)((s_request_head + s_request_used) % MUSICOL_PAGE_REQUESTS);
+        s_requests[slot].offset = offset;
+        s_requests[slot].count = count;
+        s_requests[slot].id = id;
+        s_request_used++;
         queued = true;
     }
     rt_hw_interrupt_enable(level);
@@ -892,18 +909,5 @@ void musicol_playlist_open(void)
     s_page_service = app_service_start_auxiliary(owner, "page", &musicol_page_definition);
     rt_kprintf("[musicol] page worker %s ms=%lu\n", s_page_service ? "started" : "failed",
                musicol_ms());
-}
-
-bool musicol_playlist_wait(int timeout_ms)
-{
-    rt_tick_t start = rt_tick_get();
-    while (!musicol_cancelled())
-    {
-        if (musicol_playlist_count() > 0) return true;
-        if (s_status == MUSICOL_PLAYLIST_FAILED) return false;
-        if (since_ms(start) >= (unsigned long)timeout_ms) return false;
-        rt_thread_mdelay(50);
-    }
-    return false;
 }
 

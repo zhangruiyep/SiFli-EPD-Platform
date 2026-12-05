@@ -8,6 +8,9 @@
 #define MUSICOL_COMMANDS 8
 /* 歌单第 0 页等待上限：分页 worker 独立联网，服务线程只在起播/预取时等它。 */
 #define MUSICOL_PLAYLIST_WAIT_MS 8000
+/* Poll period of the play-queue wait: short enough to keep media buttons
+ * responsive, long enough not to spin the service thread. */
+#define MUSICOL_PLAYLIST_POLL_MS 20
 /* 桌面小工具封面边长：桌面按 88/112 显示，发布 96 留一点采样余量。 */
 #define MUSICOL_WIDGET_COVER 96u
 /* 桌面小工具在 app.json 里声明的 widget id。 */
@@ -276,6 +279,26 @@ static const char *current_song_id(void)
     return id ? id : MUSICOL_SONG_ID;
 }
 
+/* The page worker loads the play queue asynchronously. Keep draining media
+ * commands while waiting: blocking here would leave the desktop widget buttons
+ * unresponsive for up to MUSICOL_PLAYLIST_WAIT_MS. */
+static void playlist_wait(void)
+{
+    unsigned long start = musicol_ms();
+
+    while (!musicol_cancelled())
+    {
+        int status = MUSICOL_PLAYLIST_IDLE;
+
+        if (playlist_count() > 0) return;
+        (void)musicol_page_get(&status);
+        if (status == MUSICOL_PLAYLIST_FAILED) return;
+        if (musicol_ms() - start >= MUSICOL_PLAYLIST_WAIT_MS) return;
+        (void)media_pump();
+        rt_thread_mdelay(MUSICOL_PLAYLIST_POLL_MS);
+    }
+}
+
 /* R6：起播前按当前下标取曲目/歌词/封面；队列为空时退回固定测试曲，
  * 保证不联网也能验证播放链路。切歌只重取当前曲的元数据，队列本身复用。 */
 static void prefetch_metadata(void)
@@ -286,7 +309,7 @@ static void prefetch_metadata(void)
         /* 展示页由 worker 加载，这里只需要第 0 页带回的完整 trackIds。
          * 一次取满一页，列表页打开时可直接复用已发布的数据。 */
         musicol_page_request(0, MUSICOL_LIST_ROWS_MAX);
-        musicol_playlist_wait(MUSICOL_PLAYLIST_WAIT_MS);
+        playlist_wait();
         count = playlist_count();
     }
 
@@ -849,7 +872,7 @@ static void run(epd_service_t *service)
                     if (playlist_count() <= 0)
                     {
                         musicol_page_request(0, MUSICOL_LIST_ROWS_MAX);
-                        musicol_playlist_wait(MUSICOL_PLAYLIST_WAIT_MS);
+                        playlist_wait();
                     }
                     int count = playlist_count();
                     if (count > 0 && (s_index < 0 || s_index >= count)) s_index = 0;
