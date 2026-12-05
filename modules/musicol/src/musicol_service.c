@@ -13,6 +13,14 @@
 /* Poll period of the play-queue wait: short enough to keep media buttons
  * responsive, long enough not to spin the service thread. */
 #define MUSICOL_PLAYLIST_POLL_MS 20
+
+/* 命令队列负载：PREPARE/PLAY 携带当前页面实际封面像素，其余命令为 0。 */
+typedef struct
+{
+    int command;
+    int value;
+} musicol_command_msg_t;
+
 static epd_service_t *volatile s_service;
 /* 服务线程句柄：快照/封面/媒体会话只由它发布，UI 线程的命令入队不写文件。 */
 static rt_thread_t s_thread;
@@ -47,6 +55,9 @@ static bool s_loaded_fallback;
 static rt_tick_t s_clock_start;
 static musicol_snapshot_t s_published = { .revision = 1u };
 static musicol_snapshot_t s_working;
+/* 当前封面请求像素：由 UI 随 PLAY/PREPARE 传入；桌面按钮直接播放时沿用
+ * 上一次的值（或设计值），服务线程不再调用 UI 缩放函数。 */
+static int s_cover_px = MUSICOL_COVER_DESIGN_PX;
 
 unsigned long musicol_ms(void)
 {
@@ -192,7 +203,7 @@ static void prefetch_metadata(void)
     if (!s_working.track || s_loaded_index != index || s_loaded_fallback != fallback)
     {
         s_working.track = musicol_track_load(fallback ? MUSICOL_SONG_ID : song_id,
-                                             epd_ui_px(MUSICOL_COVER_DESIGN_PX));
+                                             (unsigned)s_cover_px);
         s_loaded_index = index;
         s_loaded_fallback = fallback;
         /* 新曲目对应新的媒体实例，并重建桌面封面。 */
@@ -290,7 +301,7 @@ epd_service_t *musicol_service_handle(void)
     return s_service;
 }
 
-bool musicol_command(int command)
+static bool command_enqueue(int command, int value)
 {
     if (command == MUSICOL_CMD_STOP)
     {
@@ -353,7 +364,8 @@ bool musicol_command(int command)
         s_stop = false;
     }
     rt_hw_interrupt_enable(level);
-    if (rt_mq_send(s_commands, &command, sizeof(command)) != RT_EOK) return false;
+    musicol_command_msg_t message = { .command = command, .value = value };
+    if (rt_mq_send(s_commands, &message, sizeof(message)) != RT_EOK) return false;
     if (command == MUSICOL_CMD_PLAY)
     {
         /* Give the page immediate feedback; the service republishes CONNECTING
@@ -362,6 +374,21 @@ bool musicol_command(int command)
     }
     epd_service_wake(s_service);
     return true;
+}
+
+bool musicol_command(int command)
+{
+    return command_enqueue(command, 0);
+}
+
+bool musicol_command_play(int cover_px)
+{
+    return command_enqueue(MUSICOL_CMD_PLAY, cover_px);
+}
+
+bool musicol_command_prepare(int cover_px)
+{
+    return command_enqueue(MUSICOL_CMD_PREPARE, cover_px);
 }
 
 /* 一次性取走“整张歌单都不可播放”的标志；UI 线程据此回到列表页。 */
@@ -665,7 +692,8 @@ static void run(epd_service_t *service)
     publish(MUSICOL_IDLE, MUSICOL_ERR_NONE);
 
     if (!s_commands)
-        s_commands = rt_mq_create("musicol", sizeof(int), MUSICOL_COMMANDS, RT_IPC_FLAG_FIFO);
+        s_commands = rt_mq_create("musicol", sizeof(musicol_command_msg_t), MUSICOL_COMMANDS,
+                                  RT_IPC_FLAG_FIFO);
     rt_kprintf("[musicol] service start mq=%d ms=%lu\n", s_commands ? 1 : 0, musicol_ms());
     if (!s_commands) publish(MUSICOL_ERROR, MUSICOL_ERR_MEMORY);
 
@@ -716,9 +744,10 @@ static void run(epd_service_t *service)
         }
         /* 桌面/控制中心的播放控制：取到命令就交给下面的命令通道处理。 */
         if (musicol_output_media_pump()) continue;
-        int command;
-        if (s_commands && rt_mq_recv(s_commands, &command, sizeof(command), 0) == RT_EOK)
+        musicol_command_msg_t message;
+        if (s_commands && rt_mq_recv(s_commands, &message, sizeof(message), 0) == RT_EOK)
         {
+            int command = message.command;
             if (command == MUSICOL_CMD_SAVE_CONFIG)
             {
                 /* Playlist config was snapshotted on the UI thread; write it
@@ -727,6 +756,8 @@ static void run(epd_service_t *service)
             }
             else if (command == MUSICOL_CMD_PLAY && !s_busy)
             {
+                /* UI 传来页面实际封面像素；桌面按钮直接播放时沿用上一次的值。 */
+                if (message.value > 0) s_cover_px = message.value;
                 /* 命令入队后、服务取出前页面已经离开（STOP 置位）：这条播放作废，
                  * 否则服务会在页面退出后照样开始取流。 */
                 if (s_stop) publish(MUSICOL_IDLE, MUSICOL_ERR_NONE);
@@ -754,6 +785,7 @@ static void run(epd_service_t *service)
                 /* 进入播放页先取歌单、曲目、歌词与封面并发布快照，状态保持空闲
                  * 不取流。用户点播放时 play_track 复用同一份曲目信息，直接进入
                  * 302 解析与首段请求，省掉起播前的元数据等待。 */
+                if (message.value > 0) s_cover_px = message.value;
                 if (!s_stop)
                 {
                     if (network_ready())
@@ -803,7 +835,8 @@ const epd_background_t epd_app_background = {
 void musicol_module_init(void)
 {
     if (!s_commands)
-        s_commands = rt_mq_create("musicol", sizeof(int), MUSICOL_COMMANDS, RT_IPC_FLAG_FIFO);
+        s_commands = rt_mq_create("musicol", sizeof(musicol_command_msg_t), MUSICOL_COMMANDS,
+                                  RT_IPC_FLAG_FIFO);
 
     /* 页面退出后保留模块与运行状态（STATE 留存），下次打开直接复用。
      * 否则模块会停在“已加载但非常驻”状态：导航清理阶段会把它当成未退出的

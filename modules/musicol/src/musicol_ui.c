@@ -85,6 +85,7 @@ static void layout(musicol_page_t *page)
 
     /* 顶部：封面 + 歌名/歌手/专辑/状态。 */
     int cover = LV_MIN(epd_ui_px(220), width / 2);
+    page->cover_px = cover;
     lv_obj_set_pos(page->cover, area.x1 + (width - cover) / 2, area.y1);
     lv_obj_set_size(page->cover, cover, cover);
     lv_obj_set_style_radius(page->cover, epd_ui_px(24), 0);
@@ -432,7 +433,8 @@ static void play_clicked(lv_event_t *event)
     if (snapshot.state == MUSICOL_PAUSED) musicol_command(MUSICOL_CMD_RESUME);
     else if (snapshot.state == MUSICOL_PLAYING || snapshot.state == MUSICOL_CONNECTING)
         musicol_command(MUSICOL_CMD_PAUSE);
-    else musicol_command(MUSICOL_CMD_PLAY);
+    else musicol_command_play(page->cover_px > 0 ? page->cover_px
+                                                 : epd_ui_px(MUSICOL_COVER_DESIGN_PX));
     musicol_snapshot_get(&snapshot);
     status_update(page, &snapshot);
 }
@@ -731,7 +733,8 @@ static void page_message(gui_app_msg_type_t message)
         musicol_playlist_open();
         /* 进入页面先让服务预取歌单、曲目、歌词与封面并刷新界面，但不自动播放：
          * 用户点播放时曲目信息已在本地，直接进入取流。 */
-        musicol_command(MUSICOL_CMD_PREPARE);
+        musicol_command_prepare(page->cover_px > 0 ? page->cover_px
+                                                   : epd_ui_px(MUSICOL_COVER_DESIGN_PX));
         /* 只订阅设置变化。EPD_SERVICE_UI_DISPLAY 在每帧面板刷新后发出，而本页
          * 内容由快照驱动，订阅它只会带来无意义的回调。 */
         epd_app_ui_listen(page->screen, EPD_SERVICE_UI_SETTINGS, changed, page);

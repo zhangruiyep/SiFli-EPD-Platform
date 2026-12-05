@@ -120,6 +120,10 @@ bool musicol_command(int command);
 bool musicol_command_play_index(int index);
 bool musicol_command_prev(void);
 bool musicol_command_next(void);
+/* 带封面像素的命令：0 表示沿用上一次（或设计值）。UI 传入页面实际显示
+ * 尺寸，服务线程据此请求封面，避免数据层反向依赖 UI 缩放。 */
+bool musicol_command_play(int cover_px);
+bool musicol_command_prepare(int cover_px);
 /* 桌面/控制中心按钮命令泵。取流阻塞在 HTTP 引擎里时由 stream_cancelled 反复
  * 调用，保证播放中也能响应暂停/切歌。只在服务线程调用。 */
 void musicol_media_poll(void);

@@ -20,6 +20,8 @@ typedef struct
     lv_obj_t *screen, *back, *title;
     /* 顶部：封面与曲目信息。 */
     lv_obj_t *cover, *cover_icon, *track, *artist, *album, *status;
+    /* 布局算出的封面实际像素，随 PLAY/PREPARE 传给服务请求对应尺寸。 */
+    int cover_px;
     /* 中间：歌词区，MUSICOL_LYRIC_ROWS 行，当前句放大并垂直居中。
      * 行高按文本实测高度动态排布，三个字段由 layout() 写入。 */
     lv_obj_t *lyrics, *lyric_lines[MUSICOL_LYRIC_ROWS];
