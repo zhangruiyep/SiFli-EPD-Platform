@@ -253,6 +253,16 @@ bool musicol_command_next(void);
 /* 桌面/控制中心按钮命令泵。取流阻塞在 HTTP 引擎里时由 stream_cancelled 反复
  * 调用，保证播放中也能响应暂停/切歌。只在服务线程调用。 */
 void musicol_media_poll(void);
+
+/* ---- 输出适配（musicol_output.c）：桌面小工具与媒体会话 ---- */
+/* 绑定/解绑服务线程；未绑定时输出接口直接返回。 */
+void musicol_output_bind(epd_service_t *service, rt_thread_t thread);
+/* 发布状态与曲目变化到桌面快照和媒体会话；只允许服务线程调用。 */
+void musicol_output_sync(const musicol_snapshot_t *snapshot);
+/* 换曲：推进媒体会话实例号并重建桌面封面。 */
+void musicol_output_track_changed(const musicol_track_t *track);
+/* 泵桌面/控制中心按钮；返回是否处理过命令。 */
+bool musicol_output_media_pump(void);
 /* 打开歌单列表子页（UI 线程）。 */
 void musicol_list_open(void);
 /* 一轮自动跳过已把整张歌单都试过一遍；UI 线程取走（一次性）后返回列表页。 */

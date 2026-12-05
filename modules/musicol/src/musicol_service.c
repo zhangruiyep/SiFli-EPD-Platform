@@ -11,21 +11,11 @@
 /* Poll period of the play-queue wait: short enough to keep media buttons
  * responsive, long enough not to spin the service thread. */
 #define MUSICOL_PLAYLIST_POLL_MS 20
-/* 桌面小工具封面边长：桌面按 88/112 显示，发布 96 留一点采样余量。 */
-#define MUSICOL_WIDGET_COVER 96u
-/* 桌面小工具在 app.json 里声明的 widget id。 */
-#define MUSICOL_WIDGET_ID "player"
-
 static epd_service_t *volatile s_service;
 /* 服务线程句柄：快照/封面/媒体会话只由它发布，UI 线程的命令入队不写文件。 */
 static rt_thread_t s_thread;
 static rt_mq_t s_commands;
 static bool s_ring_ready;
-/* 本曲 96x96 封面是否已成功发布；换曲时重算。 */
-static bool s_cover_ready;
-/* 当前播放实例编号，换曲时 +1，供媒体会话区分同一应用的多次播放。 */
-static uint64_t s_media_item;
-static bool s_media_published;
 
 /* 服务线程只读 s_stop 之外的状态；s_stop 由 UI 线程置位以取消进行中的取流。 */
 static volatile bool s_stop;
@@ -61,135 +51,6 @@ unsigned long musicol_ms(void)
     return since_ms(s_clock_start);
 }
 
-static void copy_text(char *dst, size_t capacity, const char *src)
-{
-    if (!capacity) return;
-    size_t n = src ? strlen(src) : 0;
-    if (n >= capacity) n = capacity - 1u;
-    if (n) memcpy(dst, src, n);
-    dst[n] = '\0';
-}
-
-/* 把曲目封面最近邻缩成 96x96 的 L8 画布交给桌面。曲目封面是连续 stride=cover_px
- * 的灰度数据，桌面按自己的显示尺寸再缩放一次。 */
-static bool widget_cover_publish(const musicol_track_t *track)
-{
-    if (!track || !track->cover_data || track->cover_px < 2u) return false;
-    size_t bytes = (size_t)MUSICOL_WIDGET_COVER * MUSICOL_WIDGET_COVER;
-    uint8_t *buf = epd_app_alloc(bytes, EPD_APP_PSRAM);
-    if (!buf) return false;
-    unsigned src = track->cover_px;
-    for (unsigned y = 0; y < MUSICOL_WIDGET_COVER; ++y)
-    {
-        const uint8_t *row = track->cover_data + (size_t)(y * src / MUSICOL_WIDGET_COVER) * src;
-        uint8_t *dst = buf + (size_t)y * MUSICOL_WIDGET_COVER;
-        for (unsigned x = 0; x < MUSICOL_WIDGET_COVER; ++x)
-            dst[x] = row[x * src / MUSICOL_WIDGET_COVER];
-    }
-    bool ok = epd_widget_publish_canvas("musicol", MUSICOL_WIDGET_ID, buf,
-                                        MUSICOL_WIDGET_COVER, MUSICOL_WIDGET_COVER);
-    epd_app_free(buf);
-    return ok;
-}
-
-/* 换曲时重建封面：先清掉上一首的快照与画布，避免封面还没取到时显示旧图。 */
-static void widget_cover_sync(void)
-{
-    if (!s_service || rt_thread_self() != s_thread) return;
-    epd_widget_clear("musicol", MUSICOL_WIDGET_ID);
-    s_cover_ready = widget_cover_publish(s_working.track);
-}
-
-/* 发布桌面小工具快照。2x1 只用画布，4x1 另取标题/歌手；播放状态由媒体会话
- * 决定按钮图标，这里不写状态文字。 */
-static void widget_snapshot_sync(void)
-{
-    if (!s_service || rt_thread_self() != s_thread) return;
-    epd_widget_snapshot_t ws;
-    memset(&ws, 0, sizeof(ws));
-    ws.tpl = EPD_WIDGET_TPL_MEDIA_LARGE;
-    const musicol_track_t *track = s_working.track;
-    if (track)
-    {
-        copy_text(ws.title, sizeof(ws.title), track->title);
-        copy_text(ws.secondary, sizeof(ws.secondary), track->artist);
-    }
-    if (s_cover_ready && track && track->cover_px) ws.flags |= EPD_WIDGET_FLAG_HAS_THUMB;
-    if (s_working.state == MUSICOL_PLAYING || s_working.state == MUSICOL_CONNECTING)
-        ws.flags |= EPD_WIDGET_FLAG_PLAYING;
-    epd_widget_publish("musicol", MUSICOL_WIDGET_ID, &ws);
-}
-
-/* 发布/撤销控制中心与桌面共用的媒体会话。空闲与出错时撤销，避免长期占用
- * 其它音乐应用的会话所有权。 */
-static void media_sync(void)
-{
-    if (!s_service || rt_thread_self() != s_thread) return;
-    const musicol_track_t *track = s_working.track;
-    int state = s_working.state;
-    bool active = track && (state == MUSICOL_CONNECTING || state == MUSICOL_PLAYING ||
-                            state == MUSICOL_PAUSED);
-    if (!active)
-    {
-        if (s_media_published)
-        {
-            epd_media_publish(s_service, NULL);
-            s_media_published = false;
-        }
-        return;
-    }
-    epd_media_t media;
-    memset(&media, 0, sizeof(media));
-    copy_text(media.title, sizeof(media.title), track->title);
-    copy_text(media.artist, sizeof(media.artist), track->artist);
-    media.audio_type = AUDIO_TYPE_LOCAL_MUSIC;
-    media.playing = state == MUSICOL_PLAYING || state == MUSICOL_CONNECTING;
-    media.capabilities = EPD_MEDIA_CAN_PLAY | EPD_MEDIA_CAN_PAUSE | EPD_MEDIA_CAN_STOP |
-                         (musicol_playlist_count() > 1 ?
-                          (EPD_MEDIA_CAN_PREVIOUS | EPD_MEDIA_CAN_NEXT) : 0);
-    if (epd_media_publish_state(s_service, &media, s_media_item, state == MUSICOL_PAUSED))
-        s_media_published = true;
-}
-
-/* 状态/曲目变化后统一刷新桌面快照与媒体会话；只允许服务线程执行。 */
-static void sync_outputs(void)
-{
-    widget_snapshot_sync();
-    media_sync();
-}
-
-/* 桌面/控制中心按钮：poll 成功即拿到服务的 sleep hold，命令交给既有命令通道后
- * 立刻归还（播放本身不持有该 hold）。 */
-static bool media_pump(void)
-{
-    epd_media_command_t command;
-    bool any = false;
-    while (s_service && epd_media_poll(s_service, &command))
-    {
-        any = true;
-        switch (command)
-        {
-        case EPD_MEDIA_PREVIOUS: musicol_command_prev(); break;
-        case EPD_MEDIA_NEXT: musicol_command_next(); break;
-        case EPD_MEDIA_PAUSE: musicol_command(MUSICOL_CMD_PAUSE); break;
-        case EPD_MEDIA_PLAY:
-            musicol_command(s_working.state == MUSICOL_PAUSED ? MUSICOL_CMD_RESUME :
-                                                                 MUSICOL_CMD_PLAY);
-            break;
-        case EPD_MEDIA_STOP: musicol_command(MUSICOL_CMD_STOP); break;
-        default: break;
-        }
-        epd_service_sleep_release(s_service);
-    }
-    return any;
-}
-
-/* 供 HTTP 取流回调调用：播放阻塞在引擎里时仍能接收桌面按钮命令。 */
-void musicol_media_poll(void)
-{
-    (void)media_pump();
-}
-
 static void publish(int state, int error)
 {
     bool changed = false;
@@ -204,7 +65,7 @@ static void publish(int state, int error)
     }
     rt_hw_interrupt_enable(level);
     if (changed && s_service) epd_service_ui_request(s_service, 0);
-    if (changed) sync_outputs();
+    if (changed) musicol_output_sync(&s_working);
 }
 
 /* 强制发布一次：即使 state/error 没变也要让 UI 看到新的曲目/歌词位置。 */
@@ -215,7 +76,7 @@ static void publish_now(void)
     s_published = s_working;
     rt_hw_interrupt_enable(level);
     if (s_service) epd_service_ui_request(s_service, 0);
-    sync_outputs();
+    musicol_output_sync(&s_working);
 }
 
 static int current_error(void)
@@ -294,7 +155,7 @@ static void playlist_wait(void)
         (void)musicol_page_get(&status);
         if (status == MUSICOL_PLAYLIST_FAILED) return;
         if (musicol_ms() - start >= MUSICOL_PLAYLIST_WAIT_MS) return;
-        (void)media_pump();
+        (void)musicol_output_media_pump();
         rt_thread_mdelay(MUSICOL_PLAYLIST_POLL_MS);
     }
 }
@@ -333,8 +194,7 @@ static void prefetch_metadata(void)
         s_loaded_index = index;
         s_loaded_fallback = fallback;
         /* 新曲目对应新的媒体实例，并重建桌面封面。 */
-        s_media_item++;
-        widget_cover_sync();
+        musicol_output_track_changed(s_working.track);
     }
     s_working.song_index = index;
     s_working.position_s = 0;
@@ -588,7 +448,7 @@ static void play_track(void)
 
     while (!network_ready())
     {
-        media_pump();
+        musicol_output_media_pump();
         if (musicol_cancelled()) break;
         if (since_ms(wait_from) >= MUSICOL_WAIT_NETWORK_MS) break;
         rt_thread_mdelay(100);
@@ -620,7 +480,7 @@ static void play_track(void)
         unsigned fresh = 0;
         while (!musicol_cancelled())
         {
-            media_pump();
+            musicol_output_media_pump();
             if (fresh == MUSICOL_ATTEMPTS) break;
             fresh++;
             /* The outer link answers 302 with a short-lived CDN URL. Asking for
@@ -667,7 +527,7 @@ static void play_track(void)
         unsigned resumes = 0;
         while (head_ok && !musicol_cancelled() && stream.received < stream.content_length)
         {
-            media_pump();
+            musicol_output_media_pump();
             if (resumes == MUSICOL_RESUMES) break;
             /* 暂停断连后不再立刻重发 Range：等 UI 恢复，避免白连。此时解码器
              * 停住，ring 保持原样，恢复后先放完 ring 里的字节再从 received 续传。 */
@@ -682,7 +542,7 @@ static void play_track(void)
                 while (musicol_paused() && !musicol_cancelled())
                 {
                     /* 暂停自旋里也要响应桌面按钮：PLAY 会把暂停标志清掉。 */
-                    media_pump();
+                    musicol_output_media_pump();
                     if (!musicol_paused() || musicol_cancelled()) break;
                     rt_thread_mdelay(50);
                 }
@@ -718,7 +578,7 @@ static void play_track(void)
             unsigned waited = 0;
             while (waited < MUSICOL_TAIL_WAIT_MS / 100 && !musicol_cancelled() && !s_play_end)
             {
-                media_pump();
+                musicol_output_media_pump();
                 if (musicol_paused())
                 {
                     if (!stream.paused)
@@ -788,6 +648,7 @@ static void run(epd_service_t *service)
 {
     s_service = service;
     s_thread = rt_thread_self();
+    musicol_output_bind(service, s_thread);
     s_stop = false;
     s_busy = false;
     s_play_end = false;
@@ -852,7 +713,7 @@ static void run(epd_service_t *service)
             continue;
         }
         /* 桌面/控制中心的播放控制：取到命令就交给下面的命令通道处理。 */
-        if (media_pump()) continue;
+        if (musicol_output_media_pump()) continue;
         int command;
         if (s_commands && rt_mq_recv(s_commands, &command, sizeof(command), 0) == RT_EOK)
         {
@@ -912,6 +773,7 @@ static void run(epd_service_t *service)
 
     /* Persist a config change that was queued right before shutdown. */
     (void)musicol_config_flush();
+    musicol_output_bind(NULL, NULL);
     s_thread = RT_NULL;
     s_service = NULL;
     rt_kprintf("[musicol] service stop ms=%lu\n", musicol_ms());
