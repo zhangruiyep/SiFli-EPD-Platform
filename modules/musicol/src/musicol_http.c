@@ -90,40 +90,65 @@ static epd_http_stream_action_t head_body(void *user, const unsigned char *data,
     return EPD_HTTP_STREAM_CONTINUE;
 }
 
-bool fetch_head(const musicol_url_t *url, musicol_stream_t *stream,
-                epd_http_stream_response_t *response)
+/* Headers shared by both requests: Accept/UA plus an optional Range. Returns
+ * the number of entries filled. */
+static size_t request_headers(epd_http_header_t *headers, const char *range)
 {
-    char range[32];
-    epd_http_header_t headers[3] = {
-        {"Accept", "audio/mpeg,*/*"},
-        {"User-Agent", "Mozilla/5.0"},
-        {NULL, NULL},
-    };
-    rt_snprintf(range, sizeof(range), "bytes=0-%u", (unsigned)(MUSICOL_HEAD_BYTES - 1u));
-    headers[2].name = "Range";
-    headers[2].value = range;
+    size_t count = 0;
 
+    headers[count].name = "Accept";
+    headers[count].value = "audio/mpeg,*/*";
+    ++count;
+    headers[count].name = "User-Agent";
+    headers[count].value = "Mozilla/5.0";
+    ++count;
+    if (range)
+    {
+        headers[count].name = "Range";
+        headers[count].value = range;
+        ++count;
+    }
+    return count;
+}
+
+/* Common request fields: bind the response to the stream and copy the URL,
+ * method and headers. Timeouts and header/body callbacks are set by callers. */
+static void request_init(epd_http_stream_request_t *request, const musicol_url_t *url,
+                         musicol_stream_t *stream, epd_http_stream_response_t *response,
+                         epd_http_header_t *headers, size_t header_count)
+{
+    memset(request, 0, sizeof(*request));
     response->struct_size = sizeof(*response);
     response->version = EPD_HTTP_STREAM_VERSION;
     stream->response = response;
 
-    epd_http_stream_request_t request = {0};
-    request.struct_size = sizeof(request);
-    request.version = EPD_HTTP_STREAM_VERSION;
-    request.host = url->host;
-    request.port = url->port;
-    request.path = url->path;
-    request.method = "GET";
-    request.headers = headers;
-    request.header_count = sizeof(headers) / sizeof(headers[0]);
+    request->struct_size = sizeof(*request);
+    request->version = EPD_HTTP_STREAM_VERSION;
+    request->host = url->host;
+    request->port = url->port;
+    request->path = url->path;
+    request->method = "GET";
+    request->headers = headers;
+    request->header_count = header_count;
+    request->cancelled = stream_cancelled;
+    request->user = stream;
+}
+
+bool fetch_head(const musicol_url_t *url, musicol_stream_t *stream,
+                epd_http_stream_response_t *response)
+{
+    char range[32];
+    epd_http_header_t headers[3];
+    epd_http_stream_request_t request;
+
+    rt_snprintf(range, sizeof(range), "bytes=0-%u", (unsigned)(MUSICOL_HEAD_BYTES - 1u));
+    request_init(&request, url, stream, response, headers, request_headers(headers, range));
     request.connect_timeout_ms = 10000;
     request.first_data_timeout_ms = 15000;
     request.idle_timeout_ms = 15000;
     request.total_timeout_ms = 20000;
-    request.cancelled = stream_cancelled;
     request.on_header = head_header;
     request.on_body = head_body;
-    request.user = stream;
 
     bool ok = epd_http_stream_perform(&request, response);
     if (!ok || response->status != 200)
@@ -141,32 +166,17 @@ bool stream_url(const musicol_url_t *url, musicol_stream_t *stream,
     /* When resuming, ask for the remainder only: the ring already holds the
      * bytes up to stream->received and must not receive them twice. */
     char range[32];
-    epd_http_header_t headers[3] = {
-        {"Accept", "audio/mpeg,*/*"},
-        {"User-Agent", "Mozilla/5.0"},
-        {NULL, NULL},
-    };
-    size_t header_count = 2;
+    epd_http_header_t headers[3];
+    const char *range_value = NULL;
+    epd_http_stream_request_t request;
+
     if (stream->resuming)
     {
         rt_snprintf(range, sizeof(range), "bytes=%u-", (unsigned)stream->received);
-        headers[2].name = "Range";
-        headers[2].value = range;
-        header_count = 3;
+        range_value = range;
     }
-    response->struct_size = sizeof(*response);
-    response->version = EPD_HTTP_STREAM_VERSION;
-    stream->response = response;
-
-    epd_http_stream_request_t request = {0};
-    request.struct_size = sizeof(request);
-    request.version = EPD_HTTP_STREAM_VERSION;
-    request.host = url->host;
-    request.port = url->port;
-    request.path = url->path;
-    request.method = "GET";
-    request.headers = headers;
-    request.header_count = header_count;
+    request_init(&request, url, stream, response, headers,
+                 request_headers(headers, range_value));
     request.connect_timeout_ms = 10000;
     request.first_data_timeout_ms = 15000;
     /* The peer (phone tethering) suspends its data path when its screen turns
@@ -174,10 +184,8 @@ bool stream_url(const musicol_url_t *url, musicol_stream_t *stream,
      * body survive it, and a real drop is resumed with Range afterwards. */
     request.idle_timeout_ms = 60000;
     request.total_timeout_ms = 900000;
-    request.cancelled = stream_cancelled;
     request.on_header = stream_header;
     request.on_body = stream_body;
-    request.user = stream;
 
     bool ok = epd_http_stream_perform(&request, response);
     if (!ok || response->status != (stream->resuming ? 206 : 200))

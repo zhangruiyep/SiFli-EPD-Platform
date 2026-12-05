@@ -3,7 +3,7 @@
 > 2026-11-30 精简重写：只保留现状、已确认结论与下一步。已完成阶段的交付细节、试错过程与历史日志已删除。
 > 2026-12-02 更新：R6/R7 已实现并推送 `origin/dev`（最新 `db41be9`），均待真机验收。
 > 2026-12-03 更新：完成进入页面预取与三态占位、停止按钮改音量弹层（5 秒无操作关闭）、播放页状态栏恢复、调试打印精简、版权声明；已推送 `origin/dev`（最新 `f872719`）。同日确认 R6/R7 按当前状态收尾，不再单独验收。
-> 2026-12-05 更新：架构评审完成，优化清单见第 11 节；本轮修复 A3（配置异步落盘）、A1（分页请求队列）、A2（等待期泵媒体命令）、B5（拆出输出适配层）、B4（公共头按层拆分）、B6（拆出歌单配置层）与 C7（封面像素由 UI 传入）。
+> 2026-12-05 更新：架构评审完成，优化清单见第 11 节；本轮修复 A3（配置异步落盘）、A1（分页请求队列）、A2（等待期泵媒体命令）、B5（拆出输出适配层）、B4（公共头按层拆分）、B6（拆出歌单配置层）、C7（封面像素由 UI 传入）与 C8（HTTP 请求构造去重）。
 > 节点状态标记：`待确认` → `已确认` → `开发中` → `待验收` → `完成`。
 
 ## 0. 当前状态（新会话先读本节）
@@ -417,7 +417,7 @@ sftool -p COM17 -c SF32LB57 -m nor write_flash "bootloader\bootloader.bin@0x1201
 | 数据 | `musicol_meta.c` (736) | 预取、JSON、分页 worker、播放队列 | `musicol_page_*`、`musicol_track_load/free` |
 | 数据 | `musicol_playlist_config.c` (225) | 选中歌单、预置/自定义列表、配置读写 | `musicol_playlist_*`、`musicol_config_load/flush` |
 | 数据 | `musicol_cover.c` (185) | 封面下载 → JPEGD → EPIC 抖动 → L8 | `musicol_cover_load` |
-| 适配 | `musicol_http.c` (180) | 302 解析、首段/续传请求构造 | `musicol_https_get` |
+| 适配 | `musicol_http.c` (201) | 302 解析、首段/续传请求构造 | `musicol_https_get` |
 | 适配 | `musicol_util.c` | URL/UTF-8/时间/文本过滤 | 纯函数 |
 | 资源 | `musicol_icons.c` (4492) | 图标常量数组 | — |
 
@@ -435,12 +435,12 @@ sftool -p COM17 -c SF32LB57 -m nor write_flash "bootloader\bootloader.bin@0x1201
 | B6 | `musicol_meta.c` 兼做网络、JSON、分页 worker、队列与歌单配置持久化（15+ 文件级静态变量） | 新增 `musicol_playlist_config.c`：配置结构、预置表、`config_*` 与 choice/contains/preview/select/sync 全部迁出；分页缓存通过 `musicol_meta_internal.h` 暴露 `musicol_page_invalidate()`，meta.c 通过 `musicol_config_load()` 初始化选中 ID。meta.c 951 → 736 行 |
 | C9 | 注释漂移：`internal.h` 写“预置 3 个”（实际 4 个）；`musicol.c` 模块清单缺 meta/list/cover/icons | 已同步 |
 | C7 | 服务线程调 `epd_ui_px()` 决定封面像素，数据层反向依赖 UI 缩放 | 命令队列负载改为 `{command, value}`；新增 `musicol_command_play/prepare(cover_px)`，UI 在布局时记录 `page->cover_px` 并随 PLAY/PREPARE 传入；服务缓存最近值，桌面按钮直接播放时沿用。服务线程不再调用 `epd_ui_px()` |
+| C8 | `fetch_head`/`stream_url` 各写一份 Range/Header 与公共请求字段 | `musicol_http.c` 新增 `request_headers()`（Accept/UA + 可选 Range）与 `request_init()`（响应绑定、URL/方法/头/取消回调）；两处调用只补各自的超时与头/正文回调 |
 
 ### 11.3 待办（按建议顺序）
 
 | 编号 | 问题 | 建议 |
 | --- | --- | --- |
-| C8 | `fetch_head`/`stream_url` 各写一份 Range/Header 与 `cdn_url_stale` 判断 | 抽一个建请求/判定的小函数 |
 | C10 | `musicol_icons.c` 4492 行常量常驻 `.rodata` | 需要省 flash 时再评估独立资源或压缩 |
 
 不建议改动：双槽 + revision、关中断保护、ring 按需初始化、平台 HTTP 源码随 dlmodule 各编译一份——这些是当前稳定性的来源，重构收益小于风险。
