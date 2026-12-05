@@ -3,7 +3,7 @@
 > 2026-11-30 精简重写：只保留现状、已确认结论与下一步。已完成阶段的交付细节、试错过程与历史日志已删除。
 > 2026-12-02 更新：R6/R7 已实现并推送 `origin/dev`（最新 `db41be9`），均待真机验收。
 > 2026-12-03 更新：完成进入页面预取与三态占位、停止按钮改音量弹层（5 秒无操作关闭）、播放页状态栏恢复、调试打印精简、版权声明；已推送 `origin/dev`（最新 `f872719`）。同日确认 R6/R7 按当前状态收尾，不再单独验收。
-> 2026-12-05 更新：架构评审完成，优化清单见第 11 节；本轮修复 A1（分页请求队列）与 A2（等待期泵媒体命令）。
+> 2026-12-05 更新：架构评审完成，优化清单见第 11 节；本轮修复 A3（配置异步落盘）、A1（分页请求队列）与 A2（等待期泵媒体命令）。
 > 节点状态标记：`待确认` → `已确认` → `开发中` → `待验收` → `完成`。
 
 ## 0. 当前状态（新会话先读本节）
@@ -424,13 +424,13 @@ sftool -p COM17 -c SF32LB57 -m nor write_flash "bootloader\bootloader.bin@0x1201
 | --- | --- | --- |
 | A1 | 分页请求只有一个槽：列表页翻页与服务起播（第 0 页）互相覆盖，起播侧最多空等 8 s 后退回固定测试曲 | `musicol_page_request()` 改为深度 4 的 FIFO（`s_requests`/`s_request_head`/`s_request_used`），入队前按 active/published/队列去重；换歌单时 `page_invalidate()` 清空队列 |
 | A2 | `musicol_playlist_wait()` 用 `mdelay(50)` 死等，期间不泵媒体命令，桌面 widget 按钮最长 8 s 无响应 | 等待逻辑移入服务线程 `playlist_wait()`，每 20 ms 调一次 `media_pump()`；删除 `musicol_playlist_wait()` 的声明与实现（唯一调用方就是服务线程） |
+| A3 | `musicol_playlist_select/sync` 在 UI 线程同步 `config_save()`（`storage_record_save`），点击可能卡顿 | UI 线程只在关中断区内写 `s_save_record` 快照并置 `s_save_pending`，再发 `MUSICOL_CMD_SAVE_CONFIG` 唤醒服务线程；由 `musicol_config_flush()` 落盘，服务退出时补一次；命令未送达时回退同步写。`preview` 仍不写盘 |
 | C9 | 注释漂移：`internal.h` 写“预置 3 个”（实际 4 个）；`musicol.c` 模块清单缺 meta/list/cover/icons | 已同步 |
 
 ### 11.3 待办（按建议顺序）
 
 | 编号 | 问题 | 建议 |
 | --- | --- | --- |
-| A3 | `musicol_playlist_select/sync` 在 UI 线程同步 `config_save()`（`storage_record_save`），点击可能卡顿 | 置“配置脏”标志，由服务 worker 异步落盘；保留 `preview` 不写盘的语义 |
 | B5 | `musicol_service.c` 混合状态机、快照、媒体会话与 widget 输出，其中约 120 行是纯输出适配 | 拆 `musicol_output.c`（`widget_*`/`media_*`），服务核心降到 700 行内 |
 | B4 | `musicol_internal.h` 是全量公共头，结构体/常量/函数对全部 .c 可见 | 拆 `musicol_api.h`（跨线程契约）/`musicol_meta.h`/`musicol_ui.h` |
 | B6 | `musicol_meta.c` 兼做网络、JSON、分页 worker、队列与歌单配置持久化（15+ 文件级静态变量） | 拆 `musicol_playlist_config.c`（`config_*` 与 choice/select/sync） |

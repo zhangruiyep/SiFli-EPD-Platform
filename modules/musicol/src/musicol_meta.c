@@ -513,6 +513,10 @@ typedef struct
 } musicol_config_t;
 
 static musicol_config_t s_config;
+/* 待落盘快照：UI 线程在关中断区内拷入并由服务线程写存储，
+ * 避免 storage 写入阻塞点击响应，也避免服务线程读到写了一半的配置。 */
+static musicol_config_t s_save_record;
+static volatile bool s_save_pending;
 
 /* 配置里的标题可能没有 NUL 结尾（旧数据或损坏），按上限截断拷贝。 */
 static void config_name_copy(char *dst, const char *src)
@@ -537,13 +541,47 @@ static bool custom_contains(uint32_t id)
     return false;
 }
 
-static bool config_save(void)
+static bool config_write(const musicol_config_t *config)
 {
     char path[STORAGE_PATH_MAX];
     if (!storage_app_path(path, sizeof(path), "musicol", STORAGE_APP_DATA, "config.bin"))
         return false;
-    return storage_record_save(path, MUSICOL_CONFIG_MAGIC, MUSICOL_CONFIG_VERSION, &s_config,
-                               sizeof(s_config));
+    return storage_record_save(path, MUSICOL_CONFIG_MAGIC, MUSICOL_CONFIG_VERSION, config,
+                               sizeof(*config));
+}
+
+/* Ask the service thread to persist the current config. The caller may be on
+ * the UI thread, so only a snapshot is taken here; storage_record_save can
+ * stall on flash and must not run inside a click handler. */
+static void config_save_request(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    memcpy(&s_save_record, &s_config, sizeof(s_save_record));
+    s_save_pending = true;
+    rt_hw_interrupt_enable(level);
+
+    /* Service not reachable (queue full or not running): fall back to the old
+     * synchronous behaviour so the setting is never silently lost. */
+    if (!musicol_command(MUSICOL_CMD_SAVE_CONFIG))
+        (void)musicol_config_flush();
+}
+
+bool musicol_config_flush(void)
+{
+    if (!s_save_pending) return true;
+
+    musicol_config_t record;
+    rt_base_t level = rt_hw_interrupt_disable();
+    record = s_save_record;
+    s_save_pending = false;
+    rt_hw_interrupt_enable(level);
+
+    if (config_write(&record)) return true;
+
+    level = rt_hw_interrupt_disable();
+    s_save_pending = true;
+    rt_hw_interrupt_enable(level);
+    return false;
 }
 
 /* 配置文件只在 UI 线程首次访问时读取一次；损坏或不存在时沿用默认歌单。
@@ -647,7 +685,8 @@ bool musicol_playlist_select(uint32_t id)
     s_playlist_id = id;
     s_config.selected_id = id;
     page_invalidate();
-    return config_save();
+    config_save_request();
+    return true;
 }
 
 bool musicol_playlist_sync(uint32_t id, const char *name)
@@ -675,7 +714,7 @@ bool musicol_playlist_sync(uint32_t id, const char *name)
     }
     s_playlist_id = id;
     s_config.selected_id = id;
-    config_save();
+    config_save_request();
     return true;
 }
 

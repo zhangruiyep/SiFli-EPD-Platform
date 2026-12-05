@@ -856,7 +856,13 @@ static void run(epd_service_t *service)
         int command;
         if (s_commands && rt_mq_recv(s_commands, &command, sizeof(command), 0) == RT_EOK)
         {
-            if (command == MUSICOL_CMD_PLAY && !s_busy)
+            if (command == MUSICOL_CMD_SAVE_CONFIG)
+            {
+                /* Playlist config was snapshotted on the UI thread; write it
+                 * here so flash access never runs inside a click handler. */
+                (void)musicol_config_flush();
+            }
+            else if (command == MUSICOL_CMD_PLAY && !s_busy)
             {
                 /* 命令入队后、服务取出前页面已经离开（STOP 置位）：这条播放作废，
                  * 否则服务会在页面退出后照样开始取流。 */
@@ -904,6 +910,8 @@ static void run(epd_service_t *service)
         epd_service_wait(service, RT_WAITING_FOREVER);
     }
 
+    /* Persist a config change that was queued right before shutdown. */
+    (void)musicol_config_flush();
     s_thread = RT_NULL;
     s_service = NULL;
     rt_kprintf("[musicol] service stop ms=%lu\n", musicol_ms());

@@ -153,6 +153,8 @@ enum
     MUSICOL_CMD_LOAD_PLAYLIST,
     /* 进入播放页时预取歌单、曲目、歌词与封面并发布快照，但不启动取流。 */
     MUSICOL_CMD_PREPARE,
+    /* UI 线程已写好配置快照，请服务线程落盘；仅用于唤醒，不做其它状态变更。 */
+    MUSICOL_CMD_SAVE_CONFIG,
 };
 
 /* 歌单加载状态；UI 只读，服务线程写。INVALID 表示服务端明确返回歌单
@@ -284,10 +286,12 @@ int musicol_playlist_custom_count(void);
 /* 只切换内存中的歌单并作废展示页，不写配置；用于新增前预加载，
  * 加载失败时可用 preview(previous) 回退，不影响已保存的配置。 */
 void musicol_playlist_preview(uint32_t id);
-/* 选中已有歌单并保存。 */
+/* 选中已有歌单并异步保存（服务线程落盘）。 */
 bool musicol_playlist_select(uint32_t id);
-/* 新增或更新一个自定义歌单并保存；列表已满返回 false（内存中也不切换）。 */
+/* 新增或更新一个自定义歌单并异步保存；列表已满返回 false（内存中也不切换）。 */
 bool musicol_playlist_sync(uint32_t id, const char *name);
+/* 服务线程：把待写快照写入存储；没有待写内容时直接返回 true。 */
+bool musicol_config_flush(void);
 
 /* 请求一页；与已发布页或在途请求的 offset/count/id 相同则返回 false（去重）。
  * 任意线程可调用，内部只改请求槽并唤醒 worker。 */
