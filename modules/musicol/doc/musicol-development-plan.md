@@ -419,7 +419,7 @@ sftool -p COM17 -c SF32LB57 -m nor write_flash "bootloader\bootloader.bin@0x1201
 | 数据 | `musicol_cover.c` (185) | 封面下载 → JPEGD → EPIC 抖动 → L8 | `musicol_cover_load` |
 | 适配 | `musicol_http.c` (201) | 302 解析、首段/续传请求构造 | `musicol_https_get` |
 | 适配 | `musicol_util.c` | URL/UTF-8/时间/文本过滤 | 纯函数 |
-| 资源 | `musicol_icons.c` (4492) | 图标常量数组 | — |
+| 资源 | `musicol_icons.c` (4492) | 图标常量数组（8 图标 × 5 档，约 101 KB） | — |
 
 依赖方向单向：UI → 服务 → 数据 → 平台，UI 不直接访问 HTTP/解码器；跨线程共享数据用双槽 + revision 或关中断保护。
 
@@ -437,10 +437,10 @@ sftool -p COM17 -c SF32LB57 -m nor write_flash "bootloader\bootloader.bin@0x1201
 | C7 | 服务线程调 `epd_ui_px()` 决定封面像素，数据层反向依赖 UI 缩放 | 命令队列负载改为 `{command, value}`；新增 `musicol_command_play/prepare(cover_px)`，UI 在布局时记录 `page->cover_px` 并随 PLAY/PREPARE 传入；服务缓存最近值，桌面按钮直接播放时沿用。服务线程不再调用 `epd_ui_px()` |
 | C8 | `fetch_head`/`stream_url` 各写一份 Range/Header 与公共请求字段 | `musicol_http.c` 新增 `request_headers()`（Accept/UA + 可选 Range）与 `request_init()`（响应绑定、URL/方法/头/取消回调）；两处调用只补各自的超时与头/正文回调 |
 
-### 11.3 待办（按建议顺序）
+### 11.3 评估结论（C10）
 
-| 编号 | 问题 | 建议 |
+| 编号 | 问题 | 结论 |
 | --- | --- | --- |
-| C10 | `musicol_icons.c` 4492 行常量常驻 `.rodata` | 需要省 flash 时再评估独立资源或压缩 |
+| C10 | `musicol_icons.c` 4492 行常量常驻 `.rodata` | 已评估，暂不实施。位图数据约 101 KB（`musicol_icons.o` 全部段 121 KB），占 `fs_root` 4.6 MB 不到 3%，`musicol.so` 合计约 168 KB。改为资源文件按需解码需额外 RAM 缓冲与首帧解码延迟，收益不足；若后续 flash 紧张，优先裁掉 95%/110% 两档（约省 40 KB） |
 
 不建议改动：双槽 + revision、关中断保护、ring 按需初始化、平台 HTTP 源码随 dlmodule 各编译一份——这些是当前稳定性的来源，重构收益小于风险。
