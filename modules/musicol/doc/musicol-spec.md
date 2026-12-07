@@ -36,12 +36,15 @@
 | 上一曲/下一曲 | 按当前下标 ±1 切歌，首尾循环；切歌失败保持当前曲目并报错，网络类错误不自动连跳 |
 | 自动跳过 | 从未出声且服务端以 3xx/4xx 拒绝的曲目按歌单顺序逐首换下一首，不做“连续 N 首”提前放弃；整张歌单都试过一遍后回到列表页。网络超时/302 解析失败不跳歌 |
 | 锁屏 | 播放/连接中每秒刷新 LVGL 活跃时间（`lv_display_trigger_activity`），锁屏超时不触发；暂停、停止、出错时停止刷新，按设置正常锁屏 |
+| 物理按键 | 播放页：KEY2/KEY3 短按音量 +/−5% 并弹出音量条（与按钮共用弹层，5 秒无操作关闭），长按上一曲/下一曲；歌单页：KEY2/KEY3 短按与长按均为上一页/下一页，歌单选择或自定义歌单弹窗打开时不响应 |
 | 歌单列表子页 | 顶部歌单 ID 输入框（数字键盘，确认后保存并重载；取消恢复当前 ID），中间每页最多 10 行（按内容高度自适应），当前曲加粗并带播放图标，行点击选中播放并返回；底部 WiFi 风格翻页条 `< 1 / N >`；加载中/加载失败（点击重试）/空歌单/歌单 ID 无效各有提示；翻页只换展示内容，不打断播放与自动续播 |
 | 离开页面 | `ONSTOP` 先关闭音量弹层（含定时器），再发 `MUSICOL_CMD_STOP` 停止播放并注销监听 |
 
 图标为 musicol 私有图集：`assets/controls/*.svg`（MingCute 3.0.2）+ `assets/generate_controls.cjs` 生成 `src/musicol_icons.c/.h`，按 `epd_ui_scale_percent()` 的 90/95/100/110/120 五档预生成 I4 位图，由 `musicol_icon(id, scale)` 取用；不复用 music 模块的私有符号，也不改平台图标清单。
 
 状态：`IDLE` / `CONNECTING` / `PLAYING` / `PAUSED` / `ERROR`；错误细分 `NETWORK`、`HTTP`、`NO_LENGTH`、`MEMORY`、`AUDIO`。正常状态不显示状态行，只有 `ERROR` 才显示对应原因。中英文键表见 `i18n/strings.json`。
+
+物理键通过 `epd_app_input_listen()` 注册、`ONSTOP` 时注销；平台只向应用派发 KEY2/KEY3（KEY1 为电源键，归系统）。
 
 事件监听：只订阅 `EPD_SERVICE_UI_SETTINGS`。`localize()` 先比较 `epd_locale_revision()`，语言未变时只补状态文本，绝不重排——`layout()` 里的 `lv_obj_set_style_*` 在 LVGL v9 不比较值、会无条件 invalidate 整屏，叠加 `EPD_SERVICE_UI_DISPLAY` 的帧完成回调会形成自持重绘并占满 EPIC（详见平台编码规则技能）。
 

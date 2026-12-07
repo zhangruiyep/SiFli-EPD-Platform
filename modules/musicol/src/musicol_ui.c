@@ -12,6 +12,8 @@
 #define MUSICOL_AWAKE_TIMER_MS 1000
 /* 音量弹层无操作自动关闭的超时时间。 */
 #define MUSICOL_VOLUME_TIMEOUT_MS 5000
+/* 物理键单次调音量的步进（百分比）。 */
+#define MUSICOL_VOLUME_STEP 5
 
 static musicol_page_t *s_page;
 
@@ -501,26 +503,27 @@ static void volume_slider_released(lv_event_t *event)
     page->volume_anim = false;
 }
 
-static void volume_slider_changed(lv_event_t *event)
+/* 统一应用音量：同步滑块、百分比与系统媒体音量。
+ * lv_slider_set_value() 不会发 VALUE_CHANGED，按键路径必须直接调用这里。 */
+static void volume_apply(musicol_page_t *page, int value)
 {
-    musicol_page_t *page = lv_event_get_user_data(event);
-    int value = lv_slider_get_value(page->volume_slider);
     char text[8];
+    lv_slider_set_value(page->volume_slider, value, LV_ANIM_OFF);
     rt_snprintf(text, sizeof(text), "%d%%", value);
     epd_app_text(page->volume_value, text);
     epd_sound_set_volume(EPD_SOUND_MEDIA, (unsigned)value);
     volume_touch_reset(page);
 }
 
-static void volume_clicked(lv_event_t *event)
+static void volume_slider_changed(lv_event_t *event)
 {
     musicol_page_t *page = lv_event_get_user_data(event);
-    if (page->volume_popup)
-    {
-        volume_popup_close(page);
-        return;
-    }
+    volume_apply(page, lv_slider_get_value(page->volume_slider));
+}
 
+/* 打开音量弹层：遮罩 + 卡片 + 垂直滑块，初值取系统媒体音量。 */
+static void volume_popup_open(musicol_page_t *page)
+{
     lv_area_t area;
     epd_ui_content_area(page->screen, &area);
     int width = area.x2 - area.x1 + 1, height = area.y2 - area.y1 + 1;
@@ -604,6 +607,24 @@ static void volume_clicked(lv_event_t *event)
     page->volume_timer = lv_timer_create(volume_timeout_tick, MUSICOL_VOLUME_TIMEOUT_MS, NULL);
 }
 
+/* 物理键调音量：弹层未打开时先打开，再把音量限制在 0-100 后直接应用。 */
+static void volume_step(musicol_page_t *page, int delta)
+{
+    if (!page->volume_popup) volume_popup_open(page);
+    if (!page->volume_popup) return;
+    int value = lv_slider_get_value(page->volume_slider) + delta * MUSICOL_VOLUME_STEP;
+    if (value < 0) value = 0;
+    if (value > 100) value = 100;
+    volume_apply(page, value);
+}
+
+static void volume_clicked(lv_event_t *event)
+{
+    musicol_page_t *page = lv_event_get_user_data(event);
+    if (page->volume_popup) volume_popup_close(page);
+    else volume_popup_open(page);
+}
+
 static void queue_clicked(lv_event_t *event)
 {
     (void)event;
@@ -620,6 +641,22 @@ static void next_clicked(lv_event_t *event)
 {
     (void)event;
     musicol_command_next();
+}
+
+/* 物理键：短按 KEY2/KEY3 增/减音量并弹出音量条，长按切上一曲/下一曲。 */
+static void key_event(epd_app_key_t key, epd_app_key_event_t event, void *data)
+{
+    musicol_page_t *page = data;
+    if (!page) return;
+    if (event == EPD_APP_KEY_CLICKED)
+    {
+        volume_step(page, key == EPD_APP_KEY2 ? 1 : -1);
+    }
+    else if (event == EPD_APP_KEY_LONG_PRESSED)
+    {
+        if (key == EPD_APP_KEY2) musicol_command_prev();
+        else musicol_command_next();
+    }
 }
 
 static lv_obj_t *screen_prepare(musicol_page_t *page)
@@ -721,6 +758,7 @@ static void page_message(gui_app_msg_type_t message)
     if (message == GUI_APP_MSG_ONSTART)
     {
         page_create(page);
+        epd_app_input_listen(page->screen, key_event, page);
         page->playing = -1;
         page->locale_revision = epd_locale_revision() - 1u;
         page->shown_revision = 0;
@@ -750,6 +788,7 @@ static void page_message(gui_app_msg_type_t message)
          * 取流/播放，桌面与控制中心才有可控制的媒体会话。真正的停止由服务
          * 被回收（app_service 停止）或用户点停止触发。 */
         epd_app_ui_listen(page->screen, 0, NULL, NULL);
+        epd_app_input_unlisten(page->screen);
         if (page->awake)
         {
             lv_timer_delete(page->awake);

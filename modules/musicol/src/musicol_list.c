@@ -275,22 +275,40 @@ static void row_clicked(lv_event_t *event)
     }
 }
 
-static void previous_clicked(lv_event_t *event)
+static void page_previous(musicol_list_page_t *page)
 {
-    musicol_list_page_t *page = lv_event_get_user_data(event);
     if (!page || page->page <= 0) return;
     page->page--;
     musicol_page_request(page->page * page->rows_max, page->rows_max);
     refresh(page);
 }
 
-static void next_clicked(lv_event_t *event)
+static void page_next(musicol_list_page_t *page)
 {
-    musicol_list_page_t *page = lv_event_get_user_data(event);
     if (!page) return;
     page->page++;
     musicol_page_request(page->page * page->rows_max, page->rows_max);
     refresh(page);
+}
+
+static void previous_clicked(lv_event_t *event)
+{
+    page_previous(lv_event_get_user_data(event));
+}
+
+static void next_clicked(lv_event_t *event)
+{
+    page_next(lv_event_get_user_data(event));
+}
+
+/* 物理键：短按与长按都翻页，KEY2 上一页、KEY3 下一页；弹窗期间不响应。 */
+static void key_event(epd_app_key_t key, epd_app_key_event_t event, void *data)
+{
+    musicol_list_page_t *page = data;
+    if (!page || page->dialog || page->pending_add_id) return;
+    if (event != EPD_APP_KEY_CLICKED && event != EPD_APP_KEY_LONG_PRESSED) return;
+    if (key == EPD_APP_KEY2) page_previous(page);
+    else page_next(page);
 }
 
 static void status_clicked(lv_event_t *event)
@@ -810,6 +828,7 @@ static void list_message(gui_app_msg_type_t message, void *parameter)
     if (message == GUI_APP_MSG_ONSTART)
     {
         page_create(page);
+        epd_app_input_listen(page->screen, key_event, page);
         layout(page);
         musicol_playlist_open();
         /* 打开时先定位到当前曲所在页。 */
@@ -832,6 +851,7 @@ static void list_message(gui_app_msg_type_t message, void *parameter)
     else if (message == GUI_APP_MSG_ONSTOP)
     {
         dialog_close(page);
+        epd_app_input_unlisten(page->screen);
         if (page->timer) lv_timer_delete(page->timer);
         page->timer = NULL;
         if (page->notice_timer) lv_timer_delete(page->notice_timer);
