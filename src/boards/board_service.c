@@ -9,6 +9,8 @@
 #include "storage_internal.h"
 #include "board_service.h"
 #include "board_pm.h"
+#include "boards/battery/battery.h"
+#include "epd_panel_pm.h"
 #include "epd_compute_transport.h"
 #include "bsp_touch_pm.h"
 #include "frontlight.h"
@@ -108,6 +110,8 @@ typedef enum { POWER_IDLE, POWER_REQUESTED, POWER_SAVE, POWER_STOP, POWER_FINALI
 static power_phase_t power_phase;
 static board_power_error_t power_error;
 static bool power_restart;
+static bool power_low_battery;
+static bool power_skip_display;
 static bool power_light_suspended;
 static bool power_wallpaper_started;
 static bool power_touch_suspended;
@@ -133,6 +137,22 @@ bool board_power_shutdown_pending(void)
     bool pending = power_phase != POWER_IDLE && !power_restart;
     rt_hw_interrupt_enable(level);
     return pending;
+}
+
+bool board_power_shutdown_low_battery(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool low = power_phase != POWER_IDLE && !power_restart && power_low_battery;
+    rt_hw_interrupt_enable(level);
+    return low;
+}
+
+bool board_power_shutdown_skip_display(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool skip = power_phase != POWER_IDLE && !power_restart && power_skip_display;
+    rt_hw_interrupt_enable(level);
+    return skip;
 }
 
 board_power_error_t board_power_error(void)
@@ -193,7 +213,7 @@ static void power_wait(board_power_error_t reason)
 
 bool board_power_request(bool restart)
 {
-    if (restart && (app_installer_busy() || storage_changing() || usb_card_reader_active()))
+    if (restart && (app_installer_busy() || usb_card_reader_active()))
     {
         if (board_power_pending()) return false;
         power_fail(BOARD_POWER_ERROR_BUSY);
@@ -214,6 +234,36 @@ bool board_power_request(bool restart)
         return !restart;
     }
     power_restart = restart;
+    power_low_battery = false;
+    power_skip_display = false;
+    power_error = BOARD_POWER_ERROR_NONE;
+    power_phase = POWER_REQUESTED;
+    rt_hw_interrupt_enable(level);
+    epd_power_notify();
+    return true;
+}
+
+bool board_power_request_low_battery(bool skip_display)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    if (system_reset_factory_busy())
+    {
+        power_error = BOARD_POWER_ERROR_BUSY;
+        rt_hw_interrupt_enable(level);
+        return false;
+    }
+    if (power_phase != POWER_IDLE)
+    {
+        power_restart = false;
+        power_low_battery = true;
+        if (skip_display) power_skip_display = true;
+        rt_hw_interrupt_enable(level);
+        epd_power_notify();
+        return true;
+    }
+    power_restart = false;
+    power_low_battery = true;
+    power_skip_display = skip_display;
     power_error = BOARD_POWER_ERROR_NONE;
     power_phase = POWER_REQUESTED;
     rt_hw_interrupt_enable(level);
@@ -381,6 +431,202 @@ static board_power_error_t power_enter_hibernate(void)
     return error;
 }
 
+static void boot_configure_key1_digital(void)
+{
+#ifdef BSP_KEY1_PIN
+    HAL_PIN_Set(PAD_PA00 + BSP_KEY1_PIN, GPIO_A0 + BSP_KEY1_PIN, PIN_NOPULL, 1);
+    HAL_PIN_SetMode(PAD_PA00 + BSP_KEY1_PIN, 1, PIN_DIGITAL_IO_NORMAL);
+    rt_pin_mode(BSP_KEY1_PIN, PIN_MODE_INPUT);
+#endif
+}
+
+static void boot_wait_compute_parked(void)
+{
+#ifdef EPD_COMPUTE_ACPU
+    /* compute_init (INIT_APP_EXPORT) boots and immediately parks ACPU in SRAM.
+     * Wait briefly so ACPU cannot fetch MPI2 NOR while flash enters DPD. */
+    for (unsigned waited = 0; waited < 500u && !epd_compute_transport_parked(); waited += 10u)
+        rt_thread_mdelay(10);
+#endif
+}
+
+static void boot_enter_hibernate_forever(const char *reason)
+{
+    boot_configure_key1_digital();
+    BSP_TP_PowerDown();
+    epd_panel_sleep();
+    boot_wait_compute_parked();
+    for (;;)
+    {
+        while (board_pm_key_pressed())
+            rt_thread_mdelay(20);
+        rt_base_t level = rt_hw_interrupt_disable();
+        board_power_error_t err = board_pm_key_pressed() ? BOARD_POWER_WAIT_KEY :
+                                  power_enter_hibernate();
+        rt_hw_interrupt_enable(level);
+        LOG_W("boot: %s Hibernate retry (%d)", reason, (int)err);
+        rt_thread_mdelay(50);
+    }
+}
+
+#if defined(USING_ADC_BUTTON) && defined(BSP_KEY1_PIN) && defined(ADC_BUTTON_GROUP1_BUTTON1_VOLT)
+static bool boot_adc_is_power_key(uint32_t *mv_out)
+{
+    if (mv_out) *mv_out = 0;
+    rt_device_t adc = rt_device_find(ADC_BUTTON_ADC_DEV_NAME);
+    if (!adc || rt_device_open(adc, RT_DEVICE_OFLAG_RDONLY) != RT_EOK)
+        return board_pm_key_pressed();
+
+    HAL_PIN_Set_Analog(PAD_PA00 + BSP_KEY1_PIN, 1);
+    HAL_Delay_us(100);
+    rt_uint32_t raw = 0;
+    rt_size_t got = rt_device_read(adc, ADC_BUTTON_GROUP1_ADC_DEV_CHANNEL, &raw, sizeof(raw));
+    rt_device_close(adc);
+    boot_configure_key1_digital();
+
+    if (got != sizeof(raw)) return false;
+    uint32_t mv = raw / 10u;
+    if (mv_out) *mv_out = mv;
+    const uint32_t lo = (ADC_BUTTON_GROUP1_BUTTON1_VOLT > ADC_BUTTON_GROUP1_BUTTON1_RANGE)
+                        ? (uint32_t)(ADC_BUTTON_GROUP1_BUTTON1_VOLT - ADC_BUTTON_GROUP1_BUTTON1_RANGE) : 0u;
+    const uint32_t hi = (uint32_t)(ADC_BUTTON_GROUP1_BUTTON1_VOLT + ADC_BUTTON_GROUP1_BUTTON1_RANGE);
+    return mv >= lo && mv <= hi;
+}
+#endif
+
+static uint32_t boot_ticks_to_ms(rt_tick_t ticks)
+{
+    return (uint32_t)(((uint64_t)ticks * 1000u) / RT_TICK_PER_SECOND);
+}
+
+void board_boot_power_key_guard(void)
+{
+#ifdef BSP_KEY1_PIN
+    pm_power_on_mode_t mode = SystemPowerOnModeGet();
+    if (mode != PM_HIBERNATE_BOOT && mode != PM_SHUTDOWN_BOOT) return;
+
+    int8_t wake_pin = HAL_HPAON_QueryWakeupPin(GET_GPIO_INSTANCE(BSP_KEY1_PIN),
+                                               GET_GPIOx_PIN(BSP_KEY1_PIN));
+    uint32_t key_mask = wake_pin >= 0 ? (1UL << (uint8_t)wake_pin) : 0u;
+    uint32_t wake = pm_get_pwron_wakeup_src();
+    if (!key_mask || (wake & key_mask) == 0u) return;
+
+    enum
+    {
+        BOOT_HOLD_MS = 5000u,
+        BOOT_POLL_MS = 20u,
+        BOOT_GLITCH_MS = 40u,
+        BOOT_ROM_OVERHEAD_MS = 120u,
+        BOOT_PRE_CLAMP_MS = 800u,
+        BOOT_FINAL_ADC_LEAD_MS = 240u,
+    };
+
+    boot_configure_key1_digital();
+    rt_tick_t start_tick = rt_tick_get();
+    uint32_t pre_ms = boot_ticks_to_ms(start_tick) + BOOT_ROM_OVERHEAD_MS;
+    if (pre_ms > BOOT_PRE_CLAMP_MS) pre_ms = BOOT_PRE_CLAMP_MS;
+    uint32_t remain_ms = pre_ms < BOOT_HOLD_MS ? BOOT_HOLD_MS - pre_ms : 0u;
+
+    if (!board_pm_key_pressed())
+    {
+        LOG_I("boot: PA34 wake released early (%lu ms); returning to Hibernate", (unsigned long)pre_ms);
+        boot_enter_hibernate_forever("power-key-early");
+    }
+
+    uint32_t mv = 0;
+#if defined(USING_ADC_BUTTON) && defined(ADC_BUTTON_GROUP1_BUTTON1_VOLT)
+    if (!boot_adc_is_power_key(&mv))
+    {
+        LOG_I("boot: PA34 wake not KEY1 (%lu mV); returning to Hibernate", (unsigned long)mv);
+        boot_enter_hibernate_forever("power-key-id");
+    }
+#endif
+
+    uint32_t poll_target_ms = remain_ms > BOOT_FINAL_ADC_LEAD_MS ? remain_ms - BOOT_FINAL_ADC_LEAD_MS : 0u;
+    uint32_t released_ms = 0u;
+    while (boot_ticks_to_ms(rt_tick_get() - start_tick) < poll_target_ms)
+    {
+        if (board_pm_key_pressed())
+        {
+            released_ms = 0u;
+        }
+        else
+        {
+            released_ms += BOOT_POLL_MS;
+            if (released_ms >= BOOT_GLITCH_MS)
+            {
+                uint32_t held_ms = pre_ms + boot_ticks_to_ms(rt_tick_get() - start_tick);
+                LOG_I("boot: power key released at %lu ms (< %u ms); returning to Hibernate",
+                      (unsigned long)held_ms, (unsigned)BOOT_HOLD_MS);
+                boot_enter_hibernate_forever("power-key-short");
+            }
+        }
+        rt_thread_mdelay(BOOT_POLL_MS);
+    }
+
+#if defined(USING_ADC_BUTTON) && defined(ADC_BUTTON_GROUP1_BUTTON1_VOLT)
+    if (!boot_adc_is_power_key(&mv))
+    {
+        LOG_I("boot: power key final verify failed (%lu mV); returning to Hibernate", (unsigned long)mv);
+        boot_enter_hibernate_forever("power-key-final");
+    }
+#else
+    if (!board_pm_key_pressed())
+        boot_enter_hibernate_forever("power-key-final");
+#endif
+
+    while (boot_ticks_to_ms(rt_tick_get() - start_tick) < remain_ms)
+    {
+        if (!board_pm_key_pressed())
+            boot_enter_hibernate_forever("power-key-tail");
+        rt_thread_mdelay(BOOT_POLL_MS);
+    }
+
+    LOG_I("boot: power key held %lu ms (mv=%lu); continuing boot",
+          (unsigned long)(pre_ms + boot_ticks_to_ms(rt_tick_get() - start_tick)),
+          (unsigned long)mv);
+#endif
+}
+
+void board_boot_low_battery_guard(void)
+{
+    uint32_t mv = 0;
+    bool usb = false;
+    if (!battery_probe_critical_low(&mv, &usb)) return;
+
+    LOG_W("boot: critical low battery (%lu mV, unplugged); skipping EPD boost and entering Hibernate",
+          (unsigned long)mv);
+    boot_configure_key1_digital();
+    BSP_TP_PowerDown();
+    epd_panel_sleep();
+    boot_wait_compute_parked();
+    for (;;)
+    {
+        while (board_pm_key_pressed())
+        {
+            rt_thread_mdelay(20);
+            if (!battery_probe_critical_low(&mv, &usb))
+            {
+                LOG_I("boot: power recovered (usb=%u mv=%lu); continuing boot",
+                      (unsigned)usb, (unsigned long)mv);
+                return;
+            }
+        }
+        if (!battery_probe_critical_low(&mv, &usb))
+        {
+            LOG_I("boot: power recovered (usb=%u mv=%lu); continuing boot",
+                  (unsigned)usb, (unsigned long)mv);
+            return;
+        }
+        rt_base_t level = rt_hw_interrupt_disable();
+        board_power_error_t err = board_pm_key_pressed() ? BOARD_POWER_WAIT_KEY :
+                                  power_enter_hibernate();
+        rt_hw_interrupt_enable(level);
+        LOG_W("boot: low-battery Hibernate retry (%d)", (int)err);
+        rt_thread_mdelay(50);
+    }
+}
+
 static board_power_error_t power_finish_attempt(bool restart, bool *card_off)
 {
     board_power_error_t error = BOARD_POWER_ERROR_NONE;
@@ -426,6 +672,7 @@ static board_power_error_t power_finish_attempt(bool restart, bool *card_off)
     {
         if (!restart)
         {
+            epd_panel_sleep();
             BSP_TP_PowerDown();
             LOG_I("poweroff: storage and touch off, entering Hibernate (PERI_LDO=0x%lx)",
                   (unsigned long)hwp_pmuc->PERI_LDO);
@@ -538,6 +785,8 @@ void board_power_process(void)
         power_wallpaper_started = false;
         if (power_light_suspended) frontlight_set_suspended(false);
         power_light_suspended = false;
+        power_low_battery = false;
+        power_skip_display = false;
         power_phase = POWER_IDLE;
         portal_power_cancel();
         power_portal_paused = false;
@@ -555,8 +804,11 @@ void board_power_process(void)
         else if (storage_changing()) pending = BOARD_POWER_ERROR_STORAGE;
         if (pending != BOARD_POWER_ERROR_NONE)
         {
-            if (power_restart) power_fail(BOARD_POWER_ERROR_BUSY);
-            else if (expired) power_wait(pending);
+            if (expired)
+            {
+                if (power_restart) power_fail(BOARD_POWER_ERROR_BUSY);
+                else power_wait(pending);
+            }
             return;
         }
         if (app_service_flush())

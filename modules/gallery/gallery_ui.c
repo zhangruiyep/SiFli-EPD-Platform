@@ -703,7 +703,7 @@ static void viewer_refresh_cb(lv_event_t *event)
 {
     viewer_t *page = lv_event_get_user_data(event);
     viewer_bar_set(page, false);
-    epd_app_request_full_refresh();
+    epd_app_request_clean_full_refresh();
 }
 
 static void viewer_del_cb(lv_event_t *event)
@@ -779,6 +779,9 @@ static void viewer_update(viewer_t *page)
     }
     bool sd = !strcmp(storage_path_root(page->path), STORAGE_SD_ROOT);
     bool available = !storage_changing() && storage_path_available(page->path);
+    if (sd && !available && !storage_changing() &&
+        storage_session_preserved(STORAGE_SD, page->card_session))
+        return;
     if (!available || (sd && !storage_session_valid(STORAGE_SD, page->card_session))) {
         if (!page->unavailable) {
             gallery_cancel_request(page->request);

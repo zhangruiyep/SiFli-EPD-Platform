@@ -13,6 +13,13 @@
 #define DIR FAT_DIR
 #include <ff.h>
 #undef DIR
+/* FatFS internal FIL.flag bits (ff.c) for discarding dirty sync on removed SD. */
+#ifndef FA_MODIFIED
+#define FA_MODIFIED 0x40
+#endif
+#ifndef FA_DIRTY
+#define FA_DIRTY    0x80
+#endif
 #endif
 
 #if defined(FF_DEFINED) && FF_USE_LFN && FF_LFN_UNICODE == 2 && !FF_FS_EXFAT
@@ -548,6 +555,19 @@ static int alias_close(struct dfs_fd *fd)
     storage_lock();
     alias_change_t *change = alias_find(watch, fd);
     int result = watch->original->fops->close(fd);
+#ifdef RT_USING_DFS_ELMFAT
+    /* If the TF card was physically removed while a modified FatFS file was
+     * open, f_close()->f_sync() cannot flush to the dead medium. Abandon the
+     * dirty bits and close the FIL so DFS does not leak a permanent zombie fd
+     * that blocks unmount and device power-off. */
+    if (result < 0 && fd->type == FT_REGULAR && fd->data &&
+        watch == &watches[STORAGE_SD] && !storage_available(STORAGE_SD))
+    {
+        FIL *fp = (FIL *)fd->data;
+        fp->flag &= (BYTE)~(FA_MODIFIED | FA_DIRTY);
+        result = watch->original->fops->close(fd);
+    }
+#endif
     if (result >= 0)
     {
         if (change) { alias_changed(watch, &change->route, change->subtree); alias_link(watch, change, false); }
@@ -721,7 +741,17 @@ static int watched_close(struct dfs_fd *fd)
         return result;
     }
 #endif
-    int result = watch_for_fs(fd->fs)->original->fops->close(fd);
+    volume_watch_t *watch = watch_for_fs(fd->fs);
+    int result = watch->original->fops->close(fd);
+#if defined(RT_USING_DFS_ELMFAT) && defined(FF_DEFINED)
+    if (result < 0 && fd->type == FT_REGULAR && fd->data &&
+        watch == &watches[STORAGE_SD] && !storage_available(STORAGE_SD))
+    {
+        FIL *fp = (FIL *)fd->data;
+        fp->flag &= (BYTE)~(FA_MODIFIED | FA_DIRTY);
+        result = watch->original->fops->close(fd);
+    }
+#endif
     /* DFS retains the descriptor/path on close failure; FatFS also retains
      * its FIL. Keep the pin/writer until a successful retry retires the fd. */
     if (result >= 0)
@@ -791,11 +821,22 @@ void storage_watch_mount_ex(storage_volume_t volume, bool keep_revision)
     volume_watch_t *watch = &watches[volume];
     if (fs->ops == &watch->ops) return;
     bool preserve = keep_revision && watch->epoch != 0;
-    rt_base_t level = rt_hw_interrupt_disable();
-    watch->resetting = true;
-    rt_hw_interrupt_enable(level);
+    rt_base_t level;
+    if (!preserve)
+    {
+        level = rt_hw_interrupt_disable();
+        watch->resetting = true;
+        rt_hw_interrupt_enable(level);
+    }
     if (!watch->slots) watch->slots = watch_shared_allocate(sizeof(change_slot_t) * WATCH_SLOTS);
-    watch->original = fs->ops;
+    struct dfs_filesystem_ops ops = *fs->ops;
+    struct dfs_file_ops files = *fs->ops->fops;
+    if (files.open) files.open = watched_open;
+    if (files.close) files.close = watched_close;
+    if (files.write) files.write = watched_write;
+    if (files.ioctl) files.ioctl = watched_ioctl;
+    if (ops.unlink) ops.unlink = watched_unlink;
+    if (ops.rename) ops.rename = watched_rename;
 #ifdef WATCH_FAT_ALIASES
     if (!preserve)
     {
@@ -807,19 +848,17 @@ void storage_watch_mount_ex(storage_volume_t volume, bool keep_revision)
         if (watch->directories) memset(watch->directories, 0, sizeof(*watch->directories) * ALIAS_DIRECTORIES);
         watch->directory_use = 0;
     }
-    watch->fat = !strcmp(fs->path, STORAGE_SD_ROOT) && !strcmp(fs->ops->name, "elm");
+    bool fat = !strcmp(fs->path, STORAGE_SD_ROOT) && !strcmp(fs->ops->name, "elm");
 #endif
-    watch->ops = *fs->ops;
-    watch->files = *fs->ops->fops;
-    if (watch->files.open) watch->files.open = watched_open;
-    if (watch->files.close) watch->files.close = watched_close;
-    if (watch->files.write) watch->files.write = watched_write;
-    if (watch->files.ioctl) watch->files.ioctl = watched_ioctl;
-    if (watch->ops.unlink) watch->ops.unlink = watched_unlink;
-    if (watch->ops.rename) watch->ops.rename = watched_rename;
-    watch->ops.fops = &watch->files;
     if (!preserve && watch->slots) memset(watch->slots, 0, sizeof(change_slot_t) * WATCH_SLOTS);
     level = rt_hw_interrupt_disable();
+    watch->original = fs->ops;
+    watch->ops = ops;
+    watch->files = files;
+    watch->ops.fops = &watch->files;
+#ifdef WATCH_FAT_ALIASES
+    watch->fat = fat;
+#endif
     watch->writers = 0;
     watch->renamed_writer = false;
     if (!preserve)

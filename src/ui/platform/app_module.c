@@ -2,6 +2,7 @@
 #include "storage_internal.h"
 #include "app_module.h"
 #include "app_memory.h"
+#include "app_lv_proxy.h"
 #include "epd_input.h"
 #include <dlmodule.h>
 #include <dlfcn.h>
@@ -14,6 +15,10 @@
 #include "platform/epd_cold_runtime.h"
 #include "app_background.h"
 #include "app_service_internal.h"
+#include "net/bt_hid_internal.h"
+#ifdef BSP_USING_RTTHREAD
+#include "epd_power.h"
+#endif
 #include <lvgl.h>
 
 typedef struct app_module
@@ -233,12 +238,11 @@ static void instance_release_empty(app_instance_t *instance)
     if (epd_cold_runtime_owner_busy(instance->owner)) return;
     epd_operation_runtime_close_owner(instance->owner);
     epd_resource_runtime_close_owner(instance->owner);
+    bt_hid_platform_owner_closed(instance->owner);
     epd_memory_owner_close_trusted(instance->owner);
     if (!epd_operation_runtime_owner_drained(instance->owner) ||
         epd_resource_runtime_owner_busy(instance->owner)) return;
-#if LV_USE_EXECUTION_CONTEXT
-    lv_execution_context_cancel(instance->owner);
-#endif
+    app_lv_proxy_cancel_owner(instance->owner);
     if (instance->background_bound)
     {
         app_background_stopped(instance->owner);
@@ -269,6 +273,7 @@ static void instance_release_empty(app_instance_t *instance)
     epd_memory_owner_close_trusted(instance->owner);
     epd_memory_owner_release_trusted(instance->owner);
     rt_free(instance);
+    epd_power_notify();
 }
 
 static void *module_open_serialized(const char *path, const char *id)
@@ -432,6 +437,7 @@ static void module_close_serialized(void *module, bool retiring)
         {
             record->close_pending = true;
             retire_pending = true;
+            epd_power_notify();
             return;
         }
         record->close_pending = true;
@@ -464,6 +470,7 @@ static void module_close_serialized(void *module, bool retiring)
         {
             epd_operation_runtime_close_owner(instance->owner);
             epd_resource_runtime_close_owner(instance->owner);
+            bt_hid_platform_owner_closed(instance->owner);
             epd_memory_owner_close_trusted(instance->owner);
             instance->resources_closing = true;
         }
@@ -487,9 +494,7 @@ static void module_close_serialized(void *module, bool retiring)
             epd_memory_owner_leave_trusted(cleanup_previous);
         }
         epd_memory_owner_close_trusted(instance->owner);
-#if LV_USE_EXECUTION_CONTEXT
-        lv_execution_context_cancel(instance->owner);
-#endif
+        app_lv_proxy_cancel_owner(instance->owner);
         epd_input_cleanup_closed();
         if (!epd_operation_runtime_owner_drained(instance->owner) ||
             epd_resource_runtime_owner_busy(instance->owner)) return;
@@ -611,6 +616,7 @@ static epd_memory_result_t instance_request_stop(app_instance_t *instance)
         instance->termination_requested = true;
         instance->eviction_requested = false;
         retire_pending = true;
+        epd_power_notify();
     }
     return result;
 }
@@ -682,6 +688,12 @@ void app_modules_process(void)
                 /* Idle service workers are not a reason to retain RELEASE apps. */
                 if (!state.tasks && state.effective == EPD_APP_BG_RELEASE)
                     app_service_quiesce(instance->id);
+                else if (!state.tasks && state.effective == EPD_APP_BG_STATE &&
+                         state.actual != EPD_APP_BG_RETAINED)
+                    app_background_report(instance->owner, state.revision, EPD_APP_BG_RETAINED);
+                else if (state.tasks && state.effective == EPD_APP_BG_TASKS &&
+                         state.actual != EPD_APP_BG_RUNNING)
+                    app_background_report(instance->owner, state.revision, EPD_APP_BG_RUNNING);
                 retire_pending = true;
             }
         }
@@ -692,5 +704,10 @@ void app_modules_process(void)
                 break;
             }
     }
+    /* Do not self-notify here: retire_pending remains sticky while retained or
+     * task-bearing modules wait for lower-priority workers or background events
+     * (which call epd_power_notify() themselves, while active closes poll via
+     * app_modules_retiring() in epd_power_next_delay()). Self-notifying would
+     * spin the priority-19 UI thread at 100% CPU and starve priority >= 20 tasks. */
     rt_mutex_release(&module_lifecycle);
 }

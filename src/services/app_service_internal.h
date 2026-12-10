@@ -42,12 +42,22 @@ void app_service_background_changed(epd_memory_owner_t owner);
  * Expired deadlines and unfinished batches return zero. Reading does not
  * consume a request or advance the batch cursor. */
 uint32_t app_service_ui_delay(uint32_t default_ms);
+/* Nonblocking snapshot: true when all registered background service workers
+ * are suspended without imminent timers or pending UI work. */
+bool app_service_workers_idle(void);
+/* One-shot notification when background service workers transition to idle.
+ * Returns true if still busy (callback armed), false if already idle. */
+bool app_service_arm_idle_notify(void (*cb)(void));
 bool app_service_flush(void);
 bool app_service_flush_for_tf_export(uint32_t release_id);
 bool app_service_stays_for_tf_export(const char *app_id, uint32_t release_id);
 /* UI thread: persistence barrier for one application's services only.
  * False leaves its pages and workers alive so asynchronous saving can finish. */
 bool app_service_flush_app(const char *app_id);
+/* UI thread: same as app_service_flush_app() for normal page navigation, but
+ * skips forcing a synchronous /flash flush while a retained background audio
+ * task continues running (avoiding SPI NOR XIP IRQ-off stutters). */
+bool app_service_flush_app_for_nav(const char *app_id);
 /* Flush accepted changes, then atomically close admission and signal stop.
  * WAITING preserves all resources; OK means no service is left. UI thread. */
 epd_memory_result_t app_service_quiesce(const char *app_id);

@@ -91,6 +91,14 @@ void epd_memory_owner_leave(epd_memory_owner_t owner) { fixture_owner = owner; }
 epd_memory_owner_t epd_memory_owner_enter_trusted(epd_memory_owner_t owner)
 { epd_memory_owner_t old = fixture_owner; fixture_owner = owner; return old; }
 void epd_memory_owner_leave_trusted(epd_memory_owner_t owner) { fixture_owner = owner; }
+bool epd_memory_owner_retain_trusted(epd_memory_owner_t owner) { return owner != EPD_MEMORY_OWNER_INVALID; }
+void epd_memory_owner_release_trusted(epd_memory_owner_t owner) { (void)owner; }
+bool epd_memory_owner_get(epd_memory_owner_t owner, epd_memory_owner_snapshot_t *out)
+{
+    if (owner == EPD_MEMORY_OWNER_INVALID) return false;
+    if (out) { memset(out, 0, sizeof(*out)); out->owner = owner; out->account = owner; }
+    return true;
+}
 #endif
 static __declspec(thread) size_t admission_busy;
 bool epd_memory_app_backend(epd_memory_region_t region, epd_memory_backend_t *backend)
@@ -138,9 +146,13 @@ int epd_resource_cache_open(epd_resource_cache_t *cache, epd_resource_lane_t lan
 int epd_resource_cache_adopt(epd_resource_cache_t *cache, void *allocation)
 { assert(cache->provider && allocation);
   return fixture_owner == cache->owner ? EPD_RESOURCE_OK : EPD_RESOURCE_INVALID; }
+static unsigned cache_update_calls;
+static size_t cache_update_reclaimable;
 int epd_resource_cache_update(epd_resource_cache_t *cache, const void *allocator,
     size_t total, size_t reclaimable, uint32_t cost, uint32_t value)
-{ (void)cost; (void)value; assert(cache->provider && allocator && reclaimable <= total); return EPD_RESOURCE_OK; }
+{ (void)cost; (void)value; assert(cache->provider && allocator && reclaimable <= total &&
+  fixture_owner == EPD_MEMORY_OWNER_SYSTEM);
+  ++cache_update_calls; cache_update_reclaimable = reclaimable; return EPD_RESOURCE_OK; }
 #endif
 const system_font_header_t *ui_font_resource(void)
 {
@@ -1581,6 +1593,7 @@ static const test_t tests[] = {
     {"reclaim_inert", reclaim_inert},
     {"reclaim_frame_pressure", reclaim_frame_pressure},
     {"reclaim_protected_cancel", reclaim_protected_cancel},
+    {"reclaim_zero_release_republishes", reclaim_zero_release_republishes},
 #endif
     {"output_memory_retry", output_memory_retry},
 #ifndef REAL_FONT_PIPE

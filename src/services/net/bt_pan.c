@@ -16,6 +16,7 @@
  */
 #include "network_internal.h"
 #include "bt_pan.h"
+#include "bt_hid_internal.h"
 #include "epd_memory.h"
 #include "bt_audio.h"
 #include "network.h"
@@ -39,7 +40,7 @@
 /*---------------------------------------------------------------------------*/
 #define PAN_TIMER_MS           3000
 #define PAN_THREAD_STACK_SIZE  4096
-#define PAN_THREAD_PRIORITY    20
+#define PAN_THREAD_PRIORITY    16
 #define PAN_THREAD_TICK        20
 #define PAN_LOCAL_NAME_MAX     (BTPAN_LOCAL_NAME_MAX_BYTES + 1)
 
@@ -66,6 +67,7 @@ typedef struct
 {
     rt_bool_t initialized;
     rt_bool_t enabled;      /* 设置页蓝牙开关 */
+    rt_bool_t discoverable; /* 仅蓝牙设置页前台可见时允许被发现扫描 */
     rt_bool_t stop_bluetooth;
     rt_bool_t pan_draining; /* 等待旧 PAN 连接/断开请求完成 */
     rt_bool_t pan_cancelled; /* Discard failure replies from an intentional disconnect. */
@@ -152,6 +154,7 @@ static void btpan_devices_finish(rt_err_t error);
 static void btpan_stop_scan(void);
 static void btpan_suspend_step(void);
 static void btpan_scan_mode(uint8_t mode);
+static uint8_t btpan_desired_scan_mode(void);
 static rt_base_t network_reset_lock(void);
 static void network_reset_unlock(rt_base_t level);
 
@@ -514,8 +517,14 @@ static int btpan_bt_event_locked(uint16_t type, uint16_t event_id, uint8_t *data
 
     /* ---- 蓝牙公共事件 ---- */
     if (type == BT_NOTIFY_COMMON && event_id == BT_NOTIFY_COMMON_SCAN_ENB_CFM_IND &&
-        !g_suspend.held && g_pan.apply_pending)
-        btpan_post(PAN_MSG_APPLY_ENABLED);
+        !g_suspend.held)
+    {
+        if (!g_reset.status.paused && data && data_len &&
+            (data[0] & ~btpan_desired_scan_mode()))
+            btpan_schedule_apply();
+        else if (g_pan.apply_pending)
+            btpan_post(PAN_MSG_APPLY_ENABLED);
+    }
     if (type == BT_NOTIFY_COMMON)
     {
         rt_bool_t should_connect_pan = RT_FALSE;
@@ -631,7 +640,7 @@ static int btpan_bt_event_locked(uint16_t type, uint16_t event_id, uint8_t *data
             /* SDK CM owns timeout reconnection; stay available for the phone. */
             if (btpan_bluetooth_allowed() && g_pan.stack_ready && btpan_has_peer_addr())
             {
-                btpan_scan_mode(3);
+                btpan_scan_mode(btpan_desired_scan_mode());
                 if (g_pan.restore_pending) btpan_schedule_apply();
             }
             else if (!g_suspend.held && !btpan_bluetooth_allowed())
@@ -856,6 +865,33 @@ static void btpan_connect_profile(void)
     }
 }
 
+static bool btpan_has_paired_devices(void)
+{
+    if (btpan_has_peer_addr()) return true;
+#ifdef BSP_BT_CONNECTION_MANAGER
+    rt_base_t level = rt_hw_interrupt_disable();
+    bt_cm_bonded_dev_t *bonds = bt_cm_get_bonded_dev();
+    bool any = false;
+    for (unsigned i = 0; bonds && i < BT_CM_MAX_BOND; ++i)
+    {
+        if (bonds->info[i].is_use) { any = true; break; }
+    }
+    rt_hw_interrupt_enable(level);
+    return any;
+#else
+    return false;
+#endif
+}
+
+static uint8_t btpan_desired_scan_mode(void)
+{
+    if (!g_pan.enabled || g_reset.status.paused || g_pan.stop_bluetooth)
+        return 0;
+    if (g_pan.discoverable)
+        return 3; /* Inquiry Scan + Page Scan while Bluetooth settings page is active. */
+    return btpan_has_paired_devices() ? 2 : 0; /* Page Scan only for paired peers; quiet if unpaired. */
+}
+
 /* Coalesce policy changes while the SDK write/read sequence is outstanding.
  * In particular, a no-op must not put the SDK's scan FSM into SETTING. */
 static void btpan_scan_mode(uint8_t mode)
@@ -873,7 +909,7 @@ static void btpan_apply_enabled(void)
 {
     if (g_suspend.held) return;
     if (g_pan.stack_ready && !(g_suspend.controller_closed && btpan_bluetooth_allowed()))
-        btpan_scan_mode(g_pan.enabled && !g_reset.status.paused ? 3 : 0);
+        btpan_scan_mode(btpan_desired_scan_mode());
 
     if (g_reset.status.paused || !g_pan.enabled || g_pan.stop_bluetooth)
     {
@@ -1091,6 +1127,21 @@ rt_err_t btpan_init(const char *device_name)
     return RT_EOK;
 }
 
+void btpan_set_discoverable(bool discoverable)
+{
+    if (!g_pan.initialized) return;
+    rt_mutex_take(&g_pan_lock, RT_WAITING_FOREVER);
+    rt_bool_t next = discoverable ? RT_TRUE : RT_FALSE;
+    if (g_pan.discoverable != next)
+    {
+        rt_base_t level = rt_hw_interrupt_disable();
+        g_pan.discoverable = next;
+        (void)btpan_schedule_apply();
+        rt_hw_interrupt_enable(level);
+    }
+    rt_mutex_release(&g_pan_lock);
+}
+
 rt_err_t btpan_enable(bool enable)
 {
     if (!g_pan.initialized)
@@ -1137,6 +1188,7 @@ rt_err_t btpan_enable(bool enable)
         network_changed();
     }
     rt_mutex_release(&g_pan_lock);
+    if (result == RT_EOK && !enable) bt_hid_platform_force_stop();
     if (result == RT_EOK) ui_app_status_changed();
     return result;
 }
@@ -1179,6 +1231,14 @@ btpan_state_t btpan_get_state(void)
 bool btpan_is_ready(void)
 {
     return g_pan.stack_ready && !g_suspend.held;
+}
+
+bool btpan_is_bluetooth_allowed(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool allowed = g_pan.initialized && btpan_bluetooth_allowed();
+    rt_hw_interrupt_enable(level);
+    return allowed;
 }
 
 bool btpan_is_connected(void)
@@ -1230,6 +1290,19 @@ bool btpan_has_any_connection(void)
 bool btpan_is_network_ready(void)
 {
     return btpan_get_state() == BTPAN_STATE_NETWORK_READY;
+}
+
+bool btpan_is_standby_idle(void)
+{
+    btpan_state_t state = btpan_get_state();
+    if (state == BTPAN_STATE_OFF) return true;
+    if (state != BTPAN_STATE_READY) return false;
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool busy = g_devices.snapshot.busy || g_devices.snapshot.scanning ||
+                g_pan.pan_draining || g_suspend.held || g_suspend.scan_pending;
+    rt_hw_interrupt_enable(level);
+    if (busy || btpan_has_any_connection()) return false;
+    return btpan_ble_is_quiet();
 }
 
 static btpan_device_t *btpan_device(const uint8_t address[6], bool add)
@@ -1576,8 +1649,10 @@ static void btpan_devices_query(uint16_t type, uint16_t event, uint8_t *data)
     if (type == BTS2M_GAP && event == BTS2MU_GAP_DISCOV_CFM && data)
     {
         uint8_t result = ((BTS2S_GAP_DISCOV_CFM *)data)->res;
-        /* Rejected/duplicate requests do not end an existing inquiry. */
-        if (result != BTS2_SUCC && result != BTS2_FAILED && result != BTS2_TIMEOUT) return;
+        /* Only a duplicate-request rejection leaves an earlier inquiry running. */
+        if (result == BTS2_INQURI_REPEAT_ERR) return;
+        if (result != BTS2_SUCC)
+            LOG_W("BT inquiry cfm res=%u", (unsigned)result);
         if (!g_devices.scan_stopping) btpan_scan_finished();
         else if (!g_devices.scan_barrier_pending)
         {
@@ -1843,6 +1918,14 @@ static bool btpan_ble_links_active(void)
     return false;
 }
 
+bool btpan_ble_is_quiet(void)
+{
+    rt_base_t level = network_reset_lock();
+    bool quiet = !btpan_ble_activity_active() && !btpan_ble_links_active();
+    network_reset_unlock(level);
+    return quiet;
+}
+
 /* Connecting records count too: close_bt's no-connected-ACL fast path clears
  * CM state before a pending page/SDP operation has actually finished. */
 static bool btpan_suspend_links(bool disconnect)
@@ -1988,7 +2071,7 @@ static void btpan_suspend_step(void)
             return;
         }
         g_suspend.restoring = true;
-        g_suspend.expected_scan = g_pan.enabled && !g_reset.status.paused ? 3 : 0;
+        g_suspend.expected_scan = btpan_desired_scan_mode();
         g_suspend.scan_failed = false;
         g_suspend.scan_started = g_suspend.scan_pending = g_suspend.scan_write_pending = true;
         g_suspend.result = -RT_EBUSY;
@@ -2034,7 +2117,7 @@ static void btpan_suspend_step(void)
     {
         /* CM may temporarily use mode 0/2 for its connections. Restore the
          * platform's on/off policy once those connections have drained. */
-        uint8_t mode = g_pan.enabled && !g_reset.status.paused ? 3 : 0;
+        uint8_t mode = btpan_desired_scan_mode();
         if (mode == 0)
         {
             btpan_suspend_restore(RT_EOK);
@@ -2485,6 +2568,7 @@ rt_err_t network_reset_hold(void)
     }
     rt_err_t result = network_reset_hold_locked();
     network_reset_unlock(level);
+    bt_hid_platform_force_stop();
     return result;
 }
 
@@ -2523,6 +2607,7 @@ rt_err_t network_reset_start(void)
     network_reset_fail(NETWORK_RESET_ERROR_WLAN_UNSUPPORTED);
 #endif
     network_reset_unlock(level);
+    bt_hid_platform_force_stop();
     return result;
 }
 
