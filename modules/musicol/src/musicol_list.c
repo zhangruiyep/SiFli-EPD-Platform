@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* 歌单列表子页：顶部用下拉框选择歌单，中间按页展示曲目，底部翻页。
  * 每页条数按内容区高度计算，分页请求由独立 worker 完成；本页只读展示页，
- * 翻页不影响正在播放的歌曲。新增歌单先预加载，成功后才写入配置。 */
+ * 翻页不影响正在播放的歌曲。翻页时保留旧内容，只在屏幕中央提示加载中，
+ * 新页到达后一次性刷新。新增歌单先预加载，成功后才写入配置。 */
 #include "musicol_ui.h"
 #include "musicol_meta.h"
 #include "musicol_icons.h"
@@ -43,6 +44,17 @@ typedef struct
     uint32_t shown_revision;
     uint32_t shown_playlist_id;
     int shown_index;
+    /* 翻页冻结：新页到达前保持旧歌单名、曲目列表和页码不动，只在内容区中央
+     * 提示加载中。content_shown 表示行区域仍是有效内容，content_page/
+     * content_offset 记录该内容对应的页；request_pending 表示翻页请求在途；
+     * retry_page 为失败后点击提示要重试的页码，-1 表示不可重试；
+     * failed_revision 用于同一次失败只处理一轮。 */
+    bool content_shown;
+    bool request_pending;
+    int content_page;
+    int content_offset;
+    int retry_page;
+    uint32_t failed_revision;
     /* 新增歌单的预加载状态：pending_add_id 为等待确认的 ID，
      * pending_prev_id 用于加载失败时回退到原歌单。 */
     uint32_t pending_add_id;
@@ -55,6 +67,7 @@ static void notice_show(musicol_list_page_t *page, const char *text);
 static void dialog_layout(musicol_list_page_t *page);
 static void dialog_close(musicol_list_page_t *page);
 static void keyboard_event(lv_event_t *event);
+static void page_request(musicol_list_page_t *page);
 
 /* 选择器标题：始终显示歌单标题而不是 ID；预加载新歌单期间显示「加载中」。 */
 static void selector_text_sync(musicol_list_page_t *page)
@@ -150,7 +163,7 @@ static void selector_changed(lv_event_t *event)
     musicol_playlist_select(id);
     musicol_command_playlist_changed();
     page->page = 0;
-    musicol_page_request(0, page->rows_max);
+    page_request(page);
     refresh(page);
 }
 
@@ -263,12 +276,18 @@ static void row_clicked(lv_event_t *event)
     if (!page) return;
     int status = MUSICOL_PLAYLIST_IDLE;
     const musicol_page_data_t *data = musicol_page_get(&status);
-    if (!data || status != MUSICOL_PLAYLIST_READY) return;
+    bool ready = data && status == MUSICOL_PLAYLIST_READY;
+    if (!ready && !page->content_shown) return;
+    /* 翻页加载中列表仍显示旧页，点击按旧页的首曲索引换算，避免点了没反应。 */
+    int offset = ready ? data->offset : page->content_offset;
+    int count = musicol_playlist_count() - offset;
+    if (ready && data->count < count) count = data->count;
     for (int i = 0; i < MUSICOL_LIST_ROWS_MAX; ++i)
     {
         if (page->rows[i] != target) continue;
-        int index = data->offset + i;
-        if (i >= data->count || index >= musicol_playlist_count()) return;
+        if (i >= page->rows_max) return;
+        int index = offset + i;
+        if (i >= count || index >= musicol_playlist_count()) return;
         musicol_command_play_index(index);
         gui_app_goback();
         return;
@@ -277,17 +296,18 @@ static void row_clicked(lv_event_t *event)
 
 static void page_previous(musicol_list_page_t *page)
 {
-    if (!page || page->page <= 0) return;
+    /* 翻页请求在途时忽略连点，避免一次跨多页。 */
+    if (!page || page->request_pending || page->page <= 0) return;
     page->page--;
-    musicol_page_request(page->page * page->rows_max, page->rows_max);
+    page_request(page);
     refresh(page);
 }
 
 static void page_next(musicol_list_page_t *page)
 {
-    if (!page) return;
+    if (!page || page->request_pending) return;
     page->page++;
-    musicol_page_request(page->page * page->rows_max, page->rows_max);
+    page_request(page);
     refresh(page);
 }
 
@@ -315,7 +335,13 @@ static void status_clicked(lv_event_t *event)
 {
     musicol_list_page_t *page = lv_event_get_user_data(event);
     if (!page) return;
-    musicol_page_request(page->page * page->rows_max, page->rows_max);
+    /* 翻页失败后页码已回退，点卡片先回到失败的那一页再重试。 */
+    if (page->retry_page >= 0 && !page->request_pending)
+    {
+        page->page = page->retry_page;
+        page->retry_page = -1;
+    }
+    page_request(page);
     refresh(page);
 }
 
@@ -353,6 +379,23 @@ static void notice_show(musicol_list_page_t *page, const char *text)
         lv_timer_reset(page->notice_timer);
         lv_timer_resume(page->notice_timer);
     }
+}
+
+/* 统一登记翻页请求：refresh 的冻结分支据此区分「请求在途」和「请求已失败」。
+ * meta 层对同一 offset 的在途请求会去重，重复调用不会多发请求。 */
+static void page_request(musicol_list_page_t *page)
+{
+    if (!page || page->rows_max <= 0) return;
+    page->request_pending = true;
+    musicol_page_request(page->page * page->rows_max, page->rows_max);
+}
+
+/* 翻页提示复用内容区中央的状态卡片：只更新这张卡片，旧页内容保持可见。
+ * 卡片属于本页输入组，不会接管按键，失败时点击卡片即可重试。 */
+static void status_show(musicol_list_page_t *page, const char *text)
+{
+    epd_app_text(lv_obj_get_child(page->status, 0), text);
+    lv_obj_remove_flag(page->status, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* 关闭新增弹窗：键盘是弹窗的子对象，随弹窗一起删除。 */
@@ -495,7 +538,7 @@ static void dialog_submit(musicol_list_page_t *page)
             musicol_playlist_select(id);
             musicol_command_playlist_changed();
             page->page = 0;
-            musicol_page_request(0, page->rows_max);
+            page_request(page);
         }
         refresh(page);
         return;
@@ -509,7 +552,7 @@ static void dialog_submit(musicol_list_page_t *page)
     page->pending_prev_id = previous;
     musicol_playlist_preview(id);
     page->page = 0;
-    musicol_page_request(0, page->rows_max);
+    page_request(page);
     refresh(page);
 }
 
@@ -551,7 +594,7 @@ static void pending_check(musicol_list_page_t *page)
     page->pending_prev_id = 0;
     musicol_playlist_preview(previous);
     page->page = 0;
-    musicol_page_request(0, page->rows_max);
+    page_request(page);
     notice_show(page, epd_get_str(musicol_id_invalid));
 }
 
@@ -639,6 +682,12 @@ static void page_create(musicol_list_page_t *page)
     page->dialog_notice = NULL;
     page->pending_add_id = 0;
     page->pending_prev_id = 0;
+    page->content_shown = false;
+    page->request_pending = false;
+    page->content_page = 0;
+    page->content_offset = 0;
+    page->retry_page = -1;
+    page->failed_revision = 0;
 
     const lv_font_t *small = epd_app_font_role(EPD_FONT_SMALL);
     for (int i = 0; i < MUSICOL_LIST_ROWS_MAX; ++i)
@@ -690,6 +739,20 @@ static bool page_current(const musicol_page_data_t *data, int status, int offset
     return data->count == 0 && (data->offset == 0 || data->offset + rows >= data->total);
 }
 
+/* 当前曲高亮只取决于曲索引：翻页冻结期间显示旧页时也要跟着播放状态同步。 */
+static void row_highlight(musicol_list_page_t *page, int offset, int song_index)
+{
+    for (int i = 0; i < page->rows_max && i < MUSICOL_LIST_ROWS_MAX; ++i)
+    {
+        bool current = offset + i == song_index;
+        lv_obj_set_style_text_font(page->titles[i],
+            current ? epd_app_font_style(EPD_FONT_BODY, EPD_FONT_STYLE_BOLD)
+                    : epd_app_font_role(EPD_FONT_BODY), 0);
+        if (current) lv_obj_remove_flag(page->markers[i], LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(page->markers[i], LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 static void refresh(musicol_list_page_t *page)
 {
     if (page->pending_add_id) pending_check(page);
@@ -709,8 +772,6 @@ static void refresh(musicol_list_page_t *page)
     if (relayout) layout(page);
     if (page->rows_max <= 0) return;
 
-    int offset = page->page * page->rows_max;
-    bool fresh = page_current(data, status, offset, page->rows_max);
     /* 只有拿到当前歌单的有效总数时才纠正页码；翻页加载中总数未知，
      * 不能把页码打回第 1 页。 */
     bool known = data && data->playlist_id == playlist_id && data->total > 0;
@@ -718,8 +779,50 @@ static void refresh(musicol_list_page_t *page)
     int pages = total > 0 ? (total + page->rows_max - 1) / page->rows_max : 1;
     if (known && page->page >= pages) page->page = pages - 1;
     if (page->page < 0) page->page = 0;
-    offset = page->page * page->rows_max;
-    fresh = page_current(data, status, offset, page->rows_max);
+    int offset = page->page * page->rows_max;
+    bool fresh = page_current(data, status, offset, page->rows_max);
+    /* 翻页冻结：同一歌单内的翻页请求在途或失败时，歌单名、曲目列表和页码
+     * 都保持旧页内容，只弹居中提示，新页到达后一次性刷新。切换歌单、
+     * 歌单无效、改语言或缩放时仍走下面的清空重绘。 */
+    bool frozen = !fresh && page->content_shown && !relayout && !relocalize
+        && playlist_id == page->shown_playlist_id
+        && status != MUSICOL_PLAYLIST_INVALID;
+    if (frozen)
+    {
+        if (status == MUSICOL_PLAYLIST_FAILED)
+        {
+            /* 同一次失败只回退一轮页码，避免每帧重算。 */
+            if (revision != page->failed_revision)
+            {
+                page->failed_revision = revision;
+                page->request_pending = false;
+                if (page->page != page->content_page)
+                {
+                    page->retry_page = page->page;
+                    page->page = page->content_page;
+                }
+            }
+            if (page->request_pending)
+                status_show(page, epd_get_str(musicol_loading));
+            else if (page->retry_page >= 0)
+                status_show(page, epd_get_str(musicol_load_failed));
+            else
+                /* 旧页本身就是当前页内容，没有需要重试的翻页。 */
+                lv_obj_add_flag(page->status, LV_OBJ_FLAG_HIDDEN);
+        }
+        else
+        {
+            status_show(page, epd_get_str(musicol_loading));
+            page_request(page);
+        }
+        row_highlight(page, page->content_offset, snapshot.song_index);
+        page->shown_revision = revision;
+        page->shown_playlist_id = playlist_id;
+        page->shown_index = snapshot.song_index;
+        page->shown_page = page->page;
+        page->locale_revision = epd_locale_revision();
+        return;
+    }
 
     char name[MUSICOL_TEXT_MAX];
     musicol_text_filter(name, sizeof(name),
@@ -754,6 +857,12 @@ static void refresh(musicol_list_page_t *page)
     if (fresh)
     {
         lv_obj_add_flag(page->status, LV_OBJ_FLAG_HIDDEN);
+        /* 新页到达：记下内容对应的页，之后的翻页冻结以它为基准。 */
+        page->content_shown = data->count > 0;
+        page->content_page = page->page;
+        page->content_offset = data->offset;
+        page->request_pending = false;
+        page->retry_page = -1;
         for (int i = 0; i < MUSICOL_LIST_ROWS_MAX; ++i)
         {
             int index = data->offset + i;
@@ -773,13 +882,8 @@ static void refresh(musicol_list_page_t *page)
                                 epd_app_font_role(EPD_FONT_SMALL));
             epd_app_text(page->titles[i], title);
             epd_app_text(page->artists[i], artist);
-            bool current = index == snapshot.song_index;
-            lv_obj_set_style_text_font(page->titles[i],
-                current ? epd_app_font_style(EPD_FONT_BODY, EPD_FONT_STYLE_BOLD)
-                        : epd_app_font_role(EPD_FONT_BODY), 0);
-            if (current) lv_obj_remove_flag(page->markers[i], LV_OBJ_FLAG_HIDDEN);
-            else lv_obj_add_flag(page->markers[i], LV_OBJ_FLAG_HIDDEN);
         }
+        row_highlight(page, data->offset, snapshot.song_index);
         if (data->count == 0)
         {
             epd_app_text(lv_obj_get_child(page->status, 0),
@@ -789,6 +893,11 @@ static void refresh(musicol_list_page_t *page)
     }
     else
     {
+        page->content_shown = false;
+        page->content_page = page->page;
+        page->content_offset = offset;
+        page->request_pending = false;
+        page->retry_page = -1;
         for (int i = 0; i < MUSICOL_LIST_ROWS_MAX; ++i)
             lv_obj_add_flag(page->rows[i], LV_OBJ_FLAG_HIDDEN);
         if (status == MUSICOL_PLAYLIST_INVALID)
@@ -804,8 +913,7 @@ static void refresh(musicol_list_page_t *page)
             epd_app_text(lv_obj_get_child(page->status, 0), text);
             lv_obj_remove_flag(page->status, LV_OBJ_FLAG_HIDDEN);
             /* 失败不自动重试，避免离线时每 300ms 发一次请求；点击状态条重试。 */
-            if (status != MUSICOL_PLAYLIST_FAILED)
-                musicol_page_request(offset, page->rows_max);
+            if (status != MUSICOL_PLAYLIST_FAILED) page_request(page);
         }
     }
 
