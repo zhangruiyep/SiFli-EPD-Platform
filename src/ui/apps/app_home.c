@@ -1891,7 +1891,7 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
             lv_obj_t *ph = home_create_box(cover_box, 0, 0, cover_s, cover_s);
             bloom_style_card_white(ph, BLOOM_RADIUS_CTRL);
             lv_obj_remove_flag(ph, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_t *ic = icon_create(ph, &ui_icon_music, 0, 0);
+            lv_obj_t *ic = icon_create(ph, &ui_icon_cc_music, 0, 0);
             lv_obj_set_size(ic, epd_ui_px(wide ? 44 : 36), epd_ui_px(wide ? 44 : 36));
             lv_image_set_inner_align(ic, LV_IMAGE_ALIGN_CONTAIN);
             lv_obj_center(ic);
@@ -1908,9 +1908,9 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
             bx = w - gpad - right_w;
         }
         const lv_image_dsc_t *micons[3] = {
-            &ui_icon_previous,
-            (has_m && m.playing) ? &ui_icon_pause : &ui_icon_play,
-            &ui_icon_next
+            &ui_icon_cc_prev,
+            (has_m && m.playing) ? &ui_icon_cc_pause : &ui_icon_cc_play,
+            &ui_icon_cc_next
         };
         const epd_media_command_t mcmds[3] = {EPD_MEDIA_PREVIOUS, EPD_MEDIA_PLAY, EPD_MEDIA_NEXT};
         bool lg_direct = !home->edit_mode && home->moving_idx < 0;
