@@ -215,8 +215,9 @@ static ui_portal_accounts_t *ui_portal_accounts_create(lv_obj_t *s) {(void)s;ret
 static bool ui_portal_accounts_visible(ui_portal_accounts_t *a) {return a&&a->visible;}
 static void ui_portal_accounts_process(ui_portal_accounts_t *a,bool layout) {(void)a;(void)layout;}
 static void ui_portal_accounts_destroy(ui_portal_accounts_t *a) {(void)a;}
-static int ui_icon_wifi_entry,ui_icon_settings_display,ui_icon_settings_lock,ui_icon_volume,ui_icon_settings_apps,
-    ui_icon_settings_more,ui_icon_settings_update,ui_icon_settings_manual,ui_icon_settings_about,ui_icon_bt_entry,ui_icon_usb,ui_icon_settings_network;
+static int ui_icon_wifi_entry,ui_icon_settings_wifi,ui_icon_settings_display,ui_icon_settings_lock,ui_icon_settings_sound,
+    ui_icon_settings_voice,ui_icon_settings_apps,ui_icon_settings_more,ui_icon_settings_update,ui_icon_bt_entry,ui_icon_usb,ui_icon_settings_network,
+    ui_icon_file_flash,ui_icon_file_sd,ui_icon_file_dir,ui_icon_file_book,ui_icon_file_image,ui_icon_file_doc,ui_icon_cc_music;
 enum {DT_DIR=1, DT_REG=2};
 struct dirent {char d_name[64]; int d_type;};
 struct stat {int st_mode;};

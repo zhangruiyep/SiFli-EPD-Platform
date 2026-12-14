@@ -3,6 +3,35 @@
 #include <rthw.h>
 #include "rtos_port.h"
 #include "wifi_port.h"
+#include "epd_memory.h"
+
+/* Place AIC8800 driver worker stacks (~22 KB total) in PSRAM so HPSYS L1 SRAM
+ * heap retains ample headroom while Wi-Fi and L1 SDIO DMA staging are active. */
+rt_thread_t aicwf_rtos_thread_alloc(const char *name,
+                                    void (*entry)(void *parameter),
+                                    void *parameter,
+                                    rt_uint32_t stack_size,
+                                    rt_uint8_t priority,
+                                    rt_uint32_t tick)
+{
+    rt_thread_t thread = epd_thread_create_psram(name, entry, parameter, stack_size, priority, tick);
+    if (thread != RT_NULL)
+        return thread;
+    return rt_thread_create(name, entry, parameter, stack_size, priority, tick);
+}
+
+/* Place AIC8800 SDIO RX (64 KB) and TX aggregation (34 KB) data pools in the
+ * project's dynamic PSRAM heap while Wi-Fi is open, freeing ~76 KB of HPSYS L1
+ * SRAM heap and holding 0 B in both SRAM and PSRAM when Wi-Fi is closed. */
+void *aicwf_sdio_pool_alloc(size_t size)
+{
+    return epd_app_alloc(size, EPD_APP_PSRAM);
+}
+
+void aicwf_sdio_pool_free(void *ptr)
+{
+    epd_app_free(ptr);
+}
 
 extern rt_err_t __real_rt_thread_suspend(rt_thread_t thread);
 extern bool __real_aicwf_sdio_readb_cmd52(uint32_t address, uint8_t *data);

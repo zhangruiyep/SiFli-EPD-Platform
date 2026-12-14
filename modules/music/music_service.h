@@ -3,6 +3,7 @@
 
 #include "storage.h"
 #include "platform/epd_app.h"
+#include "music_lyrics.h"
 
 /* The UI page size is independent of the directory index budget. */
 #define MUSIC_PAGE_ROWS 7
@@ -44,7 +45,10 @@ typedef struct {
     bool ready, playing, duration_estimated, volume_available, can_seek;
     /* volume is the shared media preference, in percent, before master/mute. */
     unsigned mode, volume, timer_minutes;
-    uint32_t current_id, position_seconds, duration_seconds;
+    uint32_t current_id, position_seconds, position_ms, duration_seconds;
+    uint32_t lyrics_revision, lyric_count;
+    int32_t lyric_index;
+    bool has_lyrics, lyrics_timed;
     char title[160], artist[96], album[160];
     char format[8];
     uint32_t sample_rate;
@@ -58,12 +62,24 @@ typedef struct {
     music_list_entry_t entries[MUSIC_PAGE_ROWS];
 } music_snapshot_t;
 
+typedef struct {
+    uint32_t track_id;
+    uint32_t revision;
+    uint32_t count;
+    int32_t active;
+    bool has_lyrics;
+    bool timed;
+    char lines[MUSIC_LYRIC_WINDOW][MUSIC_LYRICS_LINE_MAX];
+} music_lyric_window_t;
+
 void music_service_init(void);
 void music_service_cleanup(void);
 bool music_start(void);
 void music_ui_active(bool active);
 bool music_submit(const music_command_t *command);
 void music_snapshot_read(music_snapshot_t *snapshot);
+bool music_lyrics_read_window(uint32_t track_id, int32_t center_index, music_lyric_window_t *out);
+bool music_lyrics_read_window_at(uint32_t track_id, uint32_t position_ms, music_lyric_window_t *out);
 /* UI thread only. Implemented by music_view.c. */
 bool music_view_present(void);
 void music_view_update(void);

@@ -40,6 +40,8 @@ EXCLUDED_HEADER_NAMES = frozenset({
     'app_package.h',
     'app_package_io.h',
     'app_sap.h',
+    'epd_crash_capture.h',
+    'epd_device_id.h',
     'epd_svg.h',
 })
 EXTRA_HEADERS = (
@@ -232,12 +234,14 @@ def sanitize_rtua_py(rtua_text):
 
 def agents_markdown(profile, export_count, fs_mib):
     board = profile.get('board', 'sf32lb57-epd-gyd7n6_hcpu')
+    version = profile.get('version', '')
     build_id = profile.get('build_id', '')
     sdk_commit = profile.get('sdk_commit', '')
+    ver_line = f"- **Firmware Version**: `{version}`\n" if version else ""
     return f"""# SiFli-EPD-Platform App SDK (`{board}`)
 
 - **Target**: `{board}` (ABI `2`, Package Format `1`)
-- **Firmware Build ID**: `{build_id}`
+{ver_line}- **Firmware Build ID**: `{build_id}`
 - **Locked SiFli-SDK Commit**: `{sdk_commit}`
 - **Exported Firmware Symbols**: {export_count} (see `firmware/exports.json` and `docs/api-index.json`)
 
@@ -356,6 +360,8 @@ def build_sdk(firmware_dir, output_zip=None, output_dir=None, nm=None):
         manifest = {
             'sdk_bundle_format': 1,
             'target': profile.get('board', ''),
+            'version': profile.get('version', ''),
+            'version_code': profile.get('version_code', 0),
             'build_id': profile.get('build_id', ''),
             'platform_commit': profile.get('platform_commit', ''),
             'sdk_commit': profile.get('sdk_commit', ''),

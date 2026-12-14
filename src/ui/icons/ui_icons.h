@@ -3,116 +3,128 @@
 #define UI_ICONS_H
 #include "lvgl.h"
 extern const lv_image_dsc_t ui_icon_bookshelf;
-extern const lv_image_dsc_t ui_icon_settings;
-extern const lv_image_dsc_t ui_icon_center_settings;
-extern const lv_image_dsc_t ui_icon_notice_close;
 extern const lv_image_dsc_t ui_icon_album;
-extern const lv_image_dsc_t ui_icon_wifi_entry;
-extern const lv_image_dsc_t ui_icon_quick;
-extern const lv_image_dsc_t ui_icon_wifi_disconnected;
-extern const lv_image_dsc_t ui_icon_wifi_disconnected_h29;
-extern const lv_image_dsc_t ui_icon_wifi_disconnected_h30;
-extern const lv_image_dsc_t ui_icon_wifi_disconnected_h35;
-extern const lv_image_dsc_t ui_icon_wifi_disconnected_h38;
-extern const lv_image_dsc_t ui_icon_bt_on;
-extern const lv_image_dsc_t ui_icon_bt_on_h29;
-extern const lv_image_dsc_t ui_icon_bt_on_h30;
-extern const lv_image_dsc_t ui_icon_bt_on_h35;
-extern const lv_image_dsc_t ui_icon_bt_on_h38;
-extern const lv_image_dsc_t ui_icon_bt_disconnected;
-extern const lv_image_dsc_t ui_icon_bt_disconnected_h29;
-extern const lv_image_dsc_t ui_icon_bt_disconnected_h30;
-extern const lv_image_dsc_t ui_icon_bt_disconnected_h35;
-extern const lv_image_dsc_t ui_icon_bt_disconnected_h38;
-extern const lv_image_dsc_t ui_icon_headset;
-extern const lv_image_dsc_t ui_icon_headset_h29;
-extern const lv_image_dsc_t ui_icon_headset_h30;
-extern const lv_image_dsc_t ui_icon_headset_h35;
-extern const lv_image_dsc_t ui_icon_headset_h38;
-extern const lv_image_dsc_t ui_icon_status_flash;
-extern const lv_image_dsc_t ui_icon_status_flash_h29;
-extern const lv_image_dsc_t ui_icon_status_flash_h30;
-extern const lv_image_dsc_t ui_icon_status_flash_h35;
-extern const lv_image_dsc_t ui_icon_status_flash_h38;
-extern const lv_image_dsc_t ui_icon_back;
-extern const lv_image_dsc_t ui_icon_home;
-extern const lv_image_dsc_t ui_icon_hide;
-extern const lv_image_dsc_t ui_icon_recent;
-extern const lv_image_dsc_t ui_icon_lock;
 extern const lv_image_dsc_t ui_icon_power;
-extern const lv_image_dsc_t ui_icon_light;
-extern const lv_image_dsc_t ui_icon_volume;
-extern const lv_image_dsc_t ui_icon_play;
-extern const lv_image_dsc_t ui_icon_pause;
-extern const lv_image_dsc_t ui_icon_previous;
-extern const lv_image_dsc_t ui_icon_next;
-extern const lv_image_dsc_t ui_icon_close;
-extern const lv_image_dsc_t ui_icon_flash;
-extern const lv_image_dsc_t ui_icon_music;
-extern const lv_image_dsc_t ui_icon_bt_entry;
-extern const lv_image_dsc_t ui_icon_wireless_settings;
-extern const lv_image_dsc_t ui_icon_usb;
-extern const lv_image_dsc_t ui_icon_settings_apps;
-extern const lv_image_dsc_t ui_icon_settings_display;
-extern const lv_image_dsc_t ui_icon_settings_lock;
-extern const lv_image_dsc_t ui_icon_settings_more;
-extern const lv_image_dsc_t ui_icon_settings_update;
-extern const lv_image_dsc_t ui_icon_settings_manual;
-extern const lv_image_dsc_t ui_icon_settings_about;
-extern const lv_image_dsc_t ui_icon_settings_network;
-extern const lv_image_dsc_t ui_icon_password_visible;
-extern const lv_image_dsc_t ui_icon_password_hidden;
-extern const lv_image_dsc_t ui_icon_nav_back;
-extern const lv_image_dsc_t ui_icon_microphone;
-extern const lv_image_dsc_t ui_icon_keyboard;
-extern const lv_image_dsc_t ui_icon_stop;
 extern const lv_image_dsc_t ui_icon_settings_app;
 extern const lv_image_dsc_t ui_icon_portal_app;
+extern const lv_image_dsc_t ui_icon_quick;
+extern const lv_image_dsc_t ui_icon_notice_close;
+extern const lv_image_dsc_t ui_icon_wifi_disconnected;
+extern const lv_image_dsc_t ui_icon_wifi_disconnected_h25;
+extern const lv_image_dsc_t ui_icon_wifi_disconnected_h27;
+extern const lv_image_dsc_t ui_icon_wifi_disconnected_h31;
+extern const lv_image_dsc_t ui_icon_wifi_disconnected_h34;
+extern const lv_image_dsc_t ui_icon_bt_on;
+extern const lv_image_dsc_t ui_icon_bt_on_h25;
+extern const lv_image_dsc_t ui_icon_bt_on_h27;
+extern const lv_image_dsc_t ui_icon_bt_on_h31;
+extern const lv_image_dsc_t ui_icon_bt_on_h34;
+extern const lv_image_dsc_t ui_icon_bt_disconnected;
+extern const lv_image_dsc_t ui_icon_bt_disconnected_h25;
+extern const lv_image_dsc_t ui_icon_bt_disconnected_h27;
+extern const lv_image_dsc_t ui_icon_bt_disconnected_h31;
+extern const lv_image_dsc_t ui_icon_bt_disconnected_h34;
+extern const lv_image_dsc_t ui_icon_headset;
+extern const lv_image_dsc_t ui_icon_headset_h25;
+extern const lv_image_dsc_t ui_icon_headset_h27;
+extern const lv_image_dsc_t ui_icon_headset_h31;
+extern const lv_image_dsc_t ui_icon_headset_h34;
+extern const lv_image_dsc_t ui_icon_batt_bolt_sm;
+extern const lv_image_dsc_t ui_icon_batt_bolt_sm_white;
+extern const lv_image_dsc_t ui_icon_batt_bolt_lg;
+extern const lv_image_dsc_t ui_icon_batt_bolt_lg_white;
+extern const lv_image_dsc_t ui_icon_hide;
+extern const lv_image_dsc_t ui_icon_nav_back;
+extern const lv_image_dsc_t ui_icon_home;
+extern const lv_image_dsc_t ui_icon_recent;
+extern const lv_image_dsc_t ui_icon_microphone;
+extern const lv_image_dsc_t ui_icon_close;
+extern const lv_image_dsc_t ui_icon_keyboard;
+extern const lv_image_dsc_t ui_icon_settings_wifi;
+extern const lv_image_dsc_t ui_icon_settings_display;
+extern const lv_image_dsc_t ui_icon_settings_lock;
+extern const lv_image_dsc_t ui_icon_settings_sound;
+extern const lv_image_dsc_t ui_icon_settings_voice;
+extern const lv_image_dsc_t ui_icon_settings_apps;
+extern const lv_image_dsc_t ui_icon_settings_more;
+extern const lv_image_dsc_t ui_icon_settings_update;
+extern const lv_image_dsc_t ui_icon_wifi_entry;
+extern const lv_image_dsc_t ui_icon_bt_entry;
+extern const lv_image_dsc_t ui_icon_usb;
+extern const lv_image_dsc_t ui_icon_settings_network;
+extern const lv_image_dsc_t ui_icon_wireless_settings;
+extern const lv_image_dsc_t ui_icon_password_visible;
+extern const lv_image_dsc_t ui_icon_password_hidden;
+extern const lv_image_dsc_t ui_icon_file_flash;
+extern const lv_image_dsc_t ui_icon_file_sd;
+extern const lv_image_dsc_t ui_icon_file_dir;
+extern const lv_image_dsc_t ui_icon_file_book;
+extern const lv_image_dsc_t ui_icon_file_image;
+extern const lv_image_dsc_t ui_icon_file_doc;
+extern const lv_image_dsc_t ui_icon_weather_sun_cloudy;
+extern const lv_image_dsc_t ui_icon_cc_lock;
+extern const lv_image_dsc_t ui_icon_cc_settings;
+extern const lv_image_dsc_t ui_icon_cc_wifi;
+extern const lv_image_dsc_t ui_icon_cc_wifi_white;
+extern const lv_image_dsc_t ui_icon_cc_bt;
+extern const lv_image_dsc_t ui_icon_cc_bt_white;
+extern const lv_image_dsc_t ui_icon_cc_music;
+extern const lv_image_dsc_t ui_icon_cc_prev;
+extern const lv_image_dsc_t ui_icon_cc_play;
+extern const lv_image_dsc_t ui_icon_cc_pause;
+extern const lv_image_dsc_t ui_icon_cc_next;
+extern const lv_image_dsc_t ui_icon_cc_sun;
+extern const lv_image_dsc_t ui_icon_cc_sun_white;
+extern const lv_image_dsc_t ui_icon_cc_vol;
+extern const lv_image_dsc_t ui_icon_cc_vol_white;
+extern const lv_image_dsc_t ui_icon_cc_vol_mute;
+extern const lv_image_dsc_t ui_icon_cc_tone_cool;
+extern const lv_image_dsc_t ui_icon_cc_tone_cool_white;
+extern const lv_image_dsc_t ui_icon_cc_tone_mixed;
+extern const lv_image_dsc_t ui_icon_cc_tone_mixed_white;
+extern const lv_image_dsc_t ui_icon_cc_tone_warm;
+extern const lv_image_dsc_t ui_icon_cc_tone_warm_white;
+extern const lv_image_dsc_t ui_icon_cc_refresh;
+extern const lv_image_dsc_t ui_icon_cc_portal;
+extern const lv_image_dsc_t ui_icon_cc_portal_white;
+extern const lv_image_dsc_t ui_icon_cc_touch_guard;
+extern const lv_image_dsc_t ui_icon_cc_touch_guard_white;
 
 static inline const lv_image_dsc_t *ui_icon_at_height(const lv_image_dsc_t *icon, unsigned height)
 {
     if (icon == &ui_icon_wifi_disconnected) {
         switch (height) {
-        case 29: return &ui_icon_wifi_disconnected_h29;
-        case 30: return &ui_icon_wifi_disconnected_h30;
-        case 35: return &ui_icon_wifi_disconnected_h35;
-        case 38: return &ui_icon_wifi_disconnected_h38;
+        case 25: return &ui_icon_wifi_disconnected_h25;
+        case 27: return &ui_icon_wifi_disconnected_h27;
+        case 31: return &ui_icon_wifi_disconnected_h31;
+        case 34: return &ui_icon_wifi_disconnected_h34;
         default: return icon;
         }
     }
     if (icon == &ui_icon_bt_on) {
         switch (height) {
-        case 29: return &ui_icon_bt_on_h29;
-        case 30: return &ui_icon_bt_on_h30;
-        case 35: return &ui_icon_bt_on_h35;
-        case 38: return &ui_icon_bt_on_h38;
+        case 25: return &ui_icon_bt_on_h25;
+        case 27: return &ui_icon_bt_on_h27;
+        case 31: return &ui_icon_bt_on_h31;
+        case 34: return &ui_icon_bt_on_h34;
         default: return icon;
         }
     }
     if (icon == &ui_icon_bt_disconnected) {
         switch (height) {
-        case 29: return &ui_icon_bt_disconnected_h29;
-        case 30: return &ui_icon_bt_disconnected_h30;
-        case 35: return &ui_icon_bt_disconnected_h35;
-        case 38: return &ui_icon_bt_disconnected_h38;
+        case 25: return &ui_icon_bt_disconnected_h25;
+        case 27: return &ui_icon_bt_disconnected_h27;
+        case 31: return &ui_icon_bt_disconnected_h31;
+        case 34: return &ui_icon_bt_disconnected_h34;
         default: return icon;
         }
     }
     if (icon == &ui_icon_headset) {
         switch (height) {
-        case 29: return &ui_icon_headset_h29;
-        case 30: return &ui_icon_headset_h30;
-        case 35: return &ui_icon_headset_h35;
-        case 38: return &ui_icon_headset_h38;
-        default: return icon;
-        }
-    }
-    if (icon == &ui_icon_status_flash) {
-        switch (height) {
-        case 29: return &ui_icon_status_flash_h29;
-        case 30: return &ui_icon_status_flash_h30;
-        case 35: return &ui_icon_status_flash_h35;
-        case 38: return &ui_icon_status_flash_h38;
+        case 25: return &ui_icon_headset_h25;
+        case 27: return &ui_icon_headset_h27;
+        case 31: return &ui_icon_headset_h31;
+        case 34: return &ui_icon_headset_h34;
         default: return icon;
         }
     }

@@ -49,7 +49,7 @@ static void keyboard_layout(bool visible)
     visible=visible && ui.keyboard;
     ui.keyboard_visible=visible;
     if(!ui.landscape){
-        int top=visible?60:188;
+        int top=visible?56:184;
         lv_obj_set_pos(ui.root,0,top);lv_obj_set_size(ui.root,684,1216-top);
         int height=ui.keyboard?epd_keyboard_preferred_height(ui.keyboard):0;
         if(ui.keyboard){
@@ -111,13 +111,16 @@ void books_ai_ui_open(lv_obj_t *parent)
 {
     memset(&ui,0,sizeof(ui));
     lv_obj_t *overlay=parent;
-    lv_obj_update_layout(overlay);
     int width=lv_obj_get_width(overlay),height=lv_obj_get_height(overlay);
+    if(width<=0 || height<=0){
+        lv_obj_update_layout(overlay);
+        width=lv_obj_get_width(overlay);height=lv_obj_get_height(overlay);
+    }
     bool landscape=width>height;
     ui.landscape=landscape;
     const int margin=24,gap=12,icon=72,body_pad=8;
     const int retry_width=114,retry_height=64;
-    int top=landscape?32:188;
+    int top=landscape?32:184;
     int panel_height=(landscape?height:1216)-top;
     int bottom=panel_height-40; /* Keep the landscape controls clear of the bottom edge. */
     int header_y=landscape?8:14;
@@ -134,7 +137,7 @@ void books_ai_ui_open(lv_obj_t *parent)
     lv_obj_set_style_bg_color(parent,lv_color_white(),0);lv_obj_set_style_bg_opa(parent,LV_OPA_COVER,0);
     if(!landscape){
         lv_obj_t *grab=panel_create(parent,(684-56)/2,10,56,5);
-        lv_obj_set_style_bg_color(grab,lv_color_hex(0x999999),0);
+        lv_obj_set_style_bg_color(grab,lv_color_hex(0x555555),0);
         lv_obj_set_style_border_width(grab,0,0);
         lv_obj_set_style_radius(grab,LV_RADIUS_CIRCLE,0);
         lv_obj_remove_flag(grab,LV_OBJ_FLAG_CLICKABLE);
@@ -143,7 +146,7 @@ void books_ai_ui_open(lv_obj_t *parent)
     label_create(parent,BR(ai),landscape?margin:32,landscape?header_y+(icon-title->line_height)/2:36,
                  landscape?chat_width-icon-gap:170,title);
     lv_obj_t *close=books_icon_button(parent,close_x,header_y,icon,icon,BOOK_ICON_CLOSE,BOOKS_MENU_BACK);
-    epd_app_input_back(overlay,close);
+    epd_app_input_back(current && current->reader_panel ? current->reader_panel : overlay,close);
     if(!books_ai_init(books_service)){empty_error(parent,BR(ai_unavailable));return;}
     ui.page_text=epd_app_alloc(BOOK_AI_CONTEXT,EPD_APP_PSRAM);
     ui.scratch=epd_app_alloc(EPD_AI_TEXT_LIMIT+1,EPD_APP_PSRAM);

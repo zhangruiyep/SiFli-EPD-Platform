@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import compute_build
 from i18n import FORMAT_FLAGS
+import version_info
 
 # SDK Windows parallel compile actions temporarily replace the process PATH.
 GIT_EXECUTABLE = shutil.which('git') or 'git'
@@ -117,7 +118,7 @@ def public_interface_files(repo):
               repo / 'src/services/net/network.h']
 
 
-def generate(repo, build, config, compute_exports=None):
+def generate(repo, build, config, compute_exports=None, version_override=None):
     repo, build = Path(repo).resolve(), Path(build).resolve()
     sdk = repo / 'SiFli-SDK'
     submodules = {}
@@ -146,18 +147,28 @@ def generate(repo, build, config, compute_exports=None):
         'component_interface': compute_build.interface_inputs(compute_build.read_json(compute_exports))
                                if compute_exports is not None else [],
     }
+    # Compute ABI build_id before attaching release metadata so tagging a tested
+    # commit does not perturb native app compatibility.
     profile['build_id'] = digest(json.dumps(profile, sort_keys=True, ensure_ascii=True).encode())
+    ver = version_info.resolve_version(
+        repo, override=version_override, git_exe=GIT_EXECUTABLE, git_env=GIT_ENVIRONMENT)
+    profile['version'] = ver['version']
+    profile['version_code'] = ver['version_code']
+    profile['is_release_tag'] = ver['is_release_tag']
     write_changed(build / 'app-profile.json',
                   (json.dumps(profile, ensure_ascii=False, indent=2) + '\n').encode())
     write_changed(build / 'epd_app_profile.h',
                   ('#ifndef EPD_APP_PROFILE_H\n#define EPD_APP_PROFILE_H\n'
                    f'#define EPD_APP_BUILD_ID "{profile["build_id"]}"\n'
                    f'#define EPD_APP_TARGET "{profile["board"]}"\n'
+                   f'#define EPD_FW_VERSION "{profile["version"]}"\n'
+                   f'#define EPD_APP_FW_VERSION_CODE {profile["version_code"]}u\n'
+                   f'#define EPD_FW_IS_RELEASE_TAG {1 if profile["is_release_tag"] else 0}\n'
                    '#endif\n').encode())
     return profile
 
 
-def scons_generate(env, repo, build, config, compute_exports):
+def scons_generate(env, repo, build, config, compute_exports, version_override=None):
     """Generate the final HCPU profile after its component export node.
 
     Bind actual HCPU object nodes to these targets, not DefineGroup source nodes.
@@ -170,13 +181,20 @@ def scons_generate(env, repo, build, config, compute_exports):
     export_path = str(Path(str(compute_exports)).resolve())
 
     def action(target, source, env):
-        generate(repo, build, captured, compute_exports=export_path)
+        generate(repo, build, captured, compute_exports=export_path,
+                 version_override=version_override)
         return 0
 
+    sources = [compute_exports, str(Path(__file__).resolve()),
+               str(Path(compute_build.__file__).resolve()),
+               str(Path(version_info.__file__).resolve()),
+               str(build / 'rtconfig.h'), str(build / 'cconfig.h'),
+               env.Value(json.dumps(values, sort_keys=True)),
+               env.Value(version_override or '')]
+    version_file = repo / 'VERSION'
+    if version_file.is_file():
+        sources.append(str(version_file))
     nodes = env.Command([str(build / name) for name in ('app-profile.json', 'epd_app_profile.h')],
-                        [compute_exports, str(Path(__file__).resolve()),
-                         str(Path(compute_build.__file__).resolve()),
-                         str(build / 'rtconfig.h'), str(build / 'cconfig.h'),
-                         env.Value(json.dumps(values, sort_keys=True))], action)
+                        sources, action)
     env.AlwaysBuild(nodes)
     return nodes

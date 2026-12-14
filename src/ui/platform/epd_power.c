@@ -79,12 +79,10 @@ extern bool epd_compute_arm_idle_notify(void (*cb)(void));
 #define FOREGROUND_STANDBY_MAX_WAIT_MS 10000u
 #define FOREGROUND_STANDBY_MIN_WAIT_MS 30u
 #define TOUCH_STANDBY_IDLE_MS 300u
+#define FAST_UI_STANDBY_IDLE_MS 1800u
 #define TOUCH_STANDBY_QUIET_MS 60u
 #define TOUCH_STANDBY_BUSY_BACKOFF_MS 500u
 #define TOUCH_STANDBY_MIN_DELAY_MS 200u
-#define TOUCH_STANDBY_POLL_FAST_MS 75u
-#define TOUCH_STANDBY_POLL_SLOW_MS 100u
-#define TOUCH_STANDBY_POLL_SLOW_AFTER_MS 2000u
 static epd_power_policy_t policy;
 static lv_obj_t *wallpaper;
 static uint32_t wallpaper_submission;
@@ -911,6 +909,7 @@ void epd_power_process(void)
         return;
     }
     state = POWER_ASLEEP;
+    (void)board_pm_tf_maybe_power_down(true);
     if (!board_pm_set_system_sleep(true))
     {
         if (key_wakeup || board_pm_key_pressed()) resume_locked(true);
@@ -989,7 +988,8 @@ uint32_t epd_power_next_delay(uint32_t delay)
         {
             uint32_t idle = lv_tick_elaps(last_activity);
             uint32_t quiet = lv_tick_elaps(standby_quiet_since);
-            if (idle < TOUCH_STANDBY_IDLE_MS) wait_ms = TOUCH_STANDBY_IDLE_MS - idle;
+            uint32_t idle_limit = epd_refresh_fast_ui_active() ? FAST_UI_STANDBY_IDLE_MS : TOUCH_STANDBY_IDLE_MS;
+            if (idle < idle_limit) wait_ms = idle_limit - idle;
             if (quiet < TOUCH_STANDBY_QUIET_MS && TOUCH_STANDBY_QUIET_MS - quiet > wait_ms)
                 wait_ms = TOUCH_STANDBY_QUIET_MS - quiet;
             if (!wait_ms && (!app_service_workers_idle() || !epd_compute_idle()))
@@ -1037,7 +1037,7 @@ static bool touch_standby_allowed(uint32_t delay)
         epd_audio_is_active() ||
         storage_changing() || storage_release_requested() || app_modules_retiring() ||
         ui_control_center_visible() || ui_navigation_busy() ||
-        lv_tick_elaps(last_activity) < TOUCH_STANDBY_IDLE_MS ||
+        lv_tick_elaps(last_activity) < (epd_refresh_fast_ui_active() ? FAST_UI_STANDBY_IDLE_MS : TOUCH_STANDBY_IDLE_MS) ||
         lv_tick_elaps(standby_quiet_since) < TOUCH_STANDBY_QUIET_MS ||
         !btpan_is_standby_idle() || !app_service_workers_idle() || !epd_compute_idle())
         return false;
@@ -1124,7 +1124,7 @@ void epd_power_wait(uint32_t delay)
      * the post-interaction window has elapsed and the display is idle. */
     if (state == POWER_ACTIVE && shutdown_state == SHUTDOWN_IDLE)
     {
-        uint32_t panel_idle_ms = TOUCH_STANDBY_IDLE_MS;
+        uint32_t panel_idle_ms = epd_refresh_fast_ui_active() ? FAST_UI_STANDBY_IDLE_MS : TOUCH_STANDBY_IDLE_MS;
 #ifdef EPD_FOREGROUND_STANDBY
         if (bsp_touch_disabled()) panel_idle_ms = FOREGROUND_STANDBY_IDLE_MS;
 #endif
@@ -1153,8 +1153,13 @@ void epd_power_wait(uint32_t delay)
                     remaining = delay - elapsed;
                 }
                 if (remaining < FOREGROUND_STANDBY_MIN_WAIT_MS) break;
+                (void)board_pm_tf_maybe_power_down(false);
                 uint32_t slice = remaining > FOREGROUND_STANDBY_MAX_WAIT_MS ?
                                  FOREGROUND_STANDBY_MAX_WAIT_MS : remaining;
+                uint32_t tf_rem = board_pm_tf_poweroff_remaining_ms();
+                if (tf_rem != UINT32_MAX && tf_rem < slice)
+                    slice = tf_rem < FOREGROUND_STANDBY_MIN_WAIT_MS ?
+                            FOREGROUND_STANDBY_MIN_WAIT_MS : tf_rem;
                 rt_err_t wait_err = rt_event_recv(&wake_event, WAKE_EVENT_WORK,
                     RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
                     rt_tick_from_millisecond(slice), &events);
@@ -1201,9 +1206,13 @@ void epd_power_wait(uint32_t delay)
                         remaining = delay - elapsed;
                     }
                     if (remaining < FOREGROUND_STANDBY_MIN_WAIT_MS) break;
-                    uint32_t poll_ms = lv_tick_elaps(last_activity) >= TOUCH_STANDBY_POLL_SLOW_AFTER_MS ?
-                                       TOUCH_STANDBY_POLL_SLOW_MS : TOUCH_STANDBY_POLL_FAST_MS;
-                    uint32_t slice = remaining > poll_ms ? poll_ms : remaining;
+                    (void)board_pm_tf_maybe_power_down(false);
+                    uint32_t slice = remaining > FOREGROUND_STANDBY_MAX_WAIT_MS ?
+                                     FOREGROUND_STANDBY_MAX_WAIT_MS : remaining;
+                    uint32_t tf_rem = board_pm_tf_poweroff_remaining_ms();
+                    if (tf_rem != UINT32_MAX && tf_rem < slice)
+                        slice = tf_rem < FOREGROUND_STANDBY_MIN_WAIT_MS ?
+                                FOREGROUND_STANDBY_MIN_WAIT_MS : tf_rem;
                     rt_err_t wait_err = rt_event_recv(&wake_event, WAKE_EVENT_WORK,
                         RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
                         rt_tick_from_millisecond(slice), &events);
@@ -1222,6 +1231,10 @@ void epd_power_wait(uint32_t delay)
                         break;
                 }
                 (void)board_pm_set_touch_poll_standby(false);
+            }
+            else if (bsp_touch_ft5446_poll_contact())
+            {
+                touch_woke = true;
             }
             ui_run_active(true);
             (void)bsp_touch_ft5446_set_poll_standby(false, touch_woke);

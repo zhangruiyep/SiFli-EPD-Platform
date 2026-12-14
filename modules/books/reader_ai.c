@@ -138,6 +138,10 @@ static void profiles_refresh(epd_service_t *owner)
     size_t count=0;
     epd_ai_error_t error=epd_ai_profile_list(owner,profiles,EPD_AI_MAX_PROFILES,&count);
     lock();
+    bool prev_auth = chat->view.authorized;
+    char prev_model[EPD_AI_MODEL_SIZE], prev_profile[EPD_AI_ID_SIZE];
+    copy(prev_model, sizeof(prev_model), chat->view.model);
+    copy(prev_profile, sizeof(prev_profile), chat->profile);
     epd_app_free(chat->profiles); chat->profiles=profiles;
     chat->profile_count=error==EPD_AI_OK?count:0;
     chat->view.authorized=false;
@@ -154,7 +158,11 @@ static void profiles_refresh(epd_service_t *owner)
                     chat->view.authorized=true; break;
                 }
         }
-    changed(); unlock();
+    if (prev_auth != chat->view.authorized ||
+        strcmp(prev_model, chat->view.model) ||
+        strcmp(prev_profile, chat->profile))
+        changed();
+    unlock();
 }
 static epd_ai_error_t configure_request(epd_ai_request_t *request)
 {
@@ -341,7 +349,7 @@ bool books_ai_bind(const char *identity,const char *title,unsigned page,const ch
         chat->view.status=BOOK_AI_IDLE;chat->view.error=EPD_AI_OK;
     }
     copy(chat->title,sizeof(chat->title),title);copy(chat->context,sizeof(chat->context),text);
-    chat->view.page=page;chat->read_id=0;changed();epd_service_wake(chat->speech);unlock();return true;
+    chat->view.page=page;chat->read_id=0;++chat->view.revision;epd_service_wake(chat->speech);unlock();return true;
 }
 bool books_ai_send(const char *question)
 {

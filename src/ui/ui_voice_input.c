@@ -283,7 +283,7 @@ static void layout(void)
     lv_obj_t *buttons[] = {voice.close, voice.record, voice.keyboard};
     for (unsigned i = 0; i < 3; ++i) {
         lv_obj_t *image = lv_obj_get_child(buttons[i], 0);
-        lv_obj_set_size(image, epd_ui_px(i == 1 ? 52 : 40), epd_ui_px(i == 1 ? 52 : 40));
+        lv_obj_set_size(image, epd_ui_px(i == 1 ? 48 : 40), epd_ui_px(i == 1 ? 48 : 40));
         lv_obj_center(image);
     }
     voice.scale = epd_ui_scale_revision();

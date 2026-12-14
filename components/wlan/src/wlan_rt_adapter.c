@@ -11,6 +11,9 @@
 #include <lwip/netifapi.h>
 #include <lwip/etharp.h>
 #include <netif/ethernetif.h>
+#ifdef RT_WLAN_PROT_LWIP_PBUF_FORCE
+#include <lwip/pbuf.h>
+#endif
 #ifdef RT_USING_NETDEV
 #include <netdev.h>
 #endif
@@ -734,8 +737,15 @@ static int adapter_send(struct rt_wlan_device *wlan, void *data, int length)
 {
     net_if_t netif;
     int result = -RT_EIO;
+#ifdef RT_WLAN_PROT_LWIP_PBUF_FORCE
+    struct pbuf *p = (struct pbuf *)data;
+    (void)length;
+    if (!p || p->tot_len == 0)
+        return -RT_EINVAL;
+#else
     if (!data || length <= 0)
         return -RT_EINVAL;
+#endif
     if (rt_mutex_take(&tx_lock, 0) != RT_EOK)
         return -RT_EBUSY;
     if (!wlan_radio_is_ready())
@@ -743,7 +753,11 @@ static int adapter_send(struct rt_wlan_device *wlan, void *data, int length)
     netif = role_netif(wlan);
     if (!netif || !aic_net_if_vif_ready(netif))
         goto done;
+#ifdef RT_WLAN_PROT_LWIP_PBUF_FORCE
+    result = aicwf_tx_eth_data_process_if(netif, (uint8_t *)p->payload, (uint32_t)p->tot_len, (void *)p);
+#else
     result = aicwf_tx_eth_data_process_if(netif, data, (uint32_t)length, RT_NULL);
+#endif
 done:
     rt_mutex_release(&tx_lock);
 #if WLAN_RADIO_DEEP_SLEEP_SUPPORTED

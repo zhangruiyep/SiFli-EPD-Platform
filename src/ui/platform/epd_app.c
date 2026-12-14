@@ -594,7 +594,7 @@ void epd_app_back_button_layout(lv_obj_t *button, int32_t x, int32_t center_y)
     lv_obj_set_style_radius(button, LV_RADIUS_CIRCLE, 0);
     lv_obj_t *icon = lv_obj_get_child(button, 0);
     lv_image_set_src(icon, &ui_icon_nav_back);
-    lv_obj_set_size(icon, epd_ui_px(60), epd_ui_px(60));
+    lv_obj_set_size(icon, epd_ui_px(48), epd_ui_px(48));
     lv_image_set_inner_align(icon, LV_IMAGE_ALIGN_CONTAIN);
     lv_obj_center(icon);
 }

@@ -14,6 +14,7 @@
 #include "platform/epd_power.h"
 #include "platform/epd_refresh.h"
 #include "ui_internal.h"
+#include "services/cloud/epd_ota.h"
 #include "ui_home_model.h"
 #include "ui_control_center.h"
 #include "platform/app_catalog.h"
@@ -503,39 +504,6 @@ static void home_ensure_layout(home_state_t *home)
 }
 
 /* ==================== Crisp Geometric Vector Icons (ZERO EMOJI) ==================== */
-
-static void draw_weather_emblem(lv_event_t *event)
-{
-    lv_area_t a;
-    lv_obj_get_coords(lv_event_get_current_target_obj(event), &a);
-    lv_layer_t *layer = lv_event_get_layer(event);
-    int32_t cx = (a.x1 + a.x2) / 2;
-    int32_t cy = (a.y1 + a.y2) / 2;
-    int32_t s = LV_MIN(lv_area_get_width(&a), lv_area_get_height(&a));
-
-    /* Crisp sun circle at upper-right */
-    lv_draw_arc_dsc_t arc;
-    lv_draw_arc_dsc_init(&arc);
-    arc.color = BLOOM_COLOR_INK;
-    arc.width = epd_ui_px(2);
-    arc.center.x = cx + s / 6;
-    arc.center.y = cy - s / 6;
-    arc.radius = (uint16_t)LV_MAX(epd_ui_px(5), s / 5);
-    arc.start_angle = 0;
-    arc.end_angle = 360;
-    lv_draw_arc(layer, &arc);
-
-    /* Minimal rounded cloud silhouette at lower-left */
-    lv_draw_rect_dsc_t rect;
-    lv_draw_rect_dsc_init(&rect);
-    rect.bg_color = BLOOM_COLOR_PAPER;
-    rect.bg_opa = LV_OPA_COVER;
-    rect.border_color = BLOOM_COLOR_INK;
-    rect.border_width = epd_ui_px(2);
-    rect.radius = LV_RADIUS_CIRCLE;
-    lv_area_t cl = {cx - s * 38 / 100, cy - s * 2 / 100, cx + s * 26 / 100, cy + s * 32 / 100};
-    lv_draw_rect(layer, &rect, &cl);
-}
 
 static void draw_book_emblem(lv_event_t *event)
 {
@@ -1843,8 +1811,8 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
         lv_obj_t *badge = home_create_box(card, pad, (card_h - badge_s) / 2, badge_s, badge_s);
         bloom_style_card_white(badge, BLOOM_RADIUS_PILL);
         lv_obj_remove_flag(badge, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_t *mi = icon_create(badge, &ui_icon_music, 0, 0);
-        lv_obj_set_size(mi, epd_ui_px(36), epd_ui_px(36));
+        lv_obj_t *mi = icon_create(badge, &ui_icon_cc_music, 0, 0);
+        lv_obj_set_size(mi, epd_ui_px(32), epd_ui_px(32));
         lv_image_set_inner_align(mi, LV_IMAGE_ALIGN_CONTAIN);
         lv_obj_center(mi);
 
@@ -1853,10 +1821,11 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
         int right_w = 3 * btn_s + 2 * btn_gap;
         int bx = w - pad - right_w;
         const lv_image_dsc_t *micons[3] = {
-            &ui_icon_previous,
-            (has_m && m.playing) ? &ui_icon_pause : &ui_icon_play,
-            &ui_icon_next
+            &ui_icon_cc_prev,
+            (has_m && m.playing) ? &ui_icon_cc_pause : &ui_icon_cc_play,
+            &ui_icon_cc_next
         };
+        const int32_t msizes[3] = {epd_ui_px(40), epd_ui_px(44), epd_ui_px(40)};
         const epd_media_command_t mcmds[3] = {EPD_MEDIA_PREVIOUS, EPD_MEDIA_PLAY, EPD_MEDIA_NEXT};
         bool media_direct = !home->edit_mode && home->moving_idx < 0;
         for (unsigned b = 0; b < 3; ++b)
@@ -1878,7 +1847,7 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
                 lv_obj_remove_flag(bt, LV_OBJ_FLAG_CLICKABLE);
             }
             lv_obj_t *ic = icon_create(bt, micons[b], 0, 0);
-            lv_obj_set_size(ic, epd_ui_px(36), epd_ui_px(36));
+            lv_obj_set_size(ic, msizes[b], msizes[b]);
             lv_image_set_inner_align(ic, LV_IMAGE_ALIGN_CONTAIN);
             lv_obj_center(ic);
             if (b == 1) home->media_play_icon = ic;
@@ -2128,7 +2097,13 @@ static void home_render_widget_tile(home_state_t *home, lv_obj_t *parent, unsign
     lv_obj_set_style_bg_opa(emb, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(emb, LV_OBJ_FLAG_CLICKABLE);
     if (!strcmp(it->app_id, "weather"))
-        lv_obj_add_event_cb(emb, draw_weather_emblem, LV_EVENT_DRAW_MAIN, NULL);
+    {
+        lv_obj_t *wi = icon_create(emb, &ui_icon_weather_sun_cloudy, 0, 0);
+        lv_obj_remove_flag(wi, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(wi, emb_s, emb_s);
+        lv_image_set_inner_align(wi, LV_IMAGE_ALIGN_CONTAIN);
+        lv_obj_center(wi);
+    }
     else if (entry)
     {
         lv_obj_t *ai = home_bind_app_icon(home, emb, entry, epd_ui_px(36));
@@ -3286,7 +3261,7 @@ static void home_update_media_widget(home_state_t *home)
     }
     if (home->media_play_icon)
     {
-        const lv_image_dsc_t *src = (has_m && m.playing) ? &ui_icon_pause : &ui_icon_play;
+        const lv_image_dsc_t *src = (has_m && m.playing) ? &ui_icon_cc_pause : &ui_icon_cc_play;
         if (lv_image_get_src(home->media_play_icon) != src)
             lv_image_set_src(home->media_play_icon, src);
     }
@@ -3440,6 +3415,17 @@ void home_process(void)
         home_update_clock_widget(home);
         epd_refresh_status_end();
     }
+    /* L3 mandatory-only OTA Home prompt (throttled to at most once per 24h). */
+    if (!current->popup && pending_page == NAV_IDLE)
+    {
+        epd_ota_offer_t mand;
+        if (epd_ota_consume_mandatory_prompt(&mand))
+        {
+            char msg[160];
+            EPD_FMT_ota_mandatory_prompt(msg, sizeof(msg), mand.version_name);
+            popup_confirm(msg, mand.changelog[0] ? mand.changelog : NULL, UI_PAGE_FIRMWARE_UPDATE);
+        }
+    }
 
     /* Background idle pre-warming of off-screen pages (hidden, 0 invalidation)
      * so even the very first swipe after boot/resume switches in < 1 ms CPU. */
@@ -3489,6 +3475,13 @@ bool home_action(int target)
             return true;
         }
         return false;
+    }
+
+    if (target == UI_PAGE_FIRMWARE_UPDATE)
+    {
+        if (current->popup) popup_close();
+        ui_navigation_run_page("settings", UI_PAGE_FIRMWARE_UPDATE);
+        return true;
     }
 
     if (target == HOME_ACT_PREV_PAGE || target == HOME_ACT_NEXT_PAGE)

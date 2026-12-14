@@ -786,48 +786,93 @@ static void clear_fast_polish(void)
 static EPD_GRAY_HOT unsigned apply_fast_polish(uint8_t slot)
 {
     if (!fast_polish_pending || !fast_erased_mask || !slot) return 0u;
+    const uint32_t slot4 = (uint32_t)slot * 0x01010101u;
+    const uint32_t zero = 0u;
     unsigned polished = 0u, next = 0, offset, length;
     while (epd_gray_next_span(&fast_polish_dirty, &next, &offset, &length))
     {
+        /* offset and length are multiples of EPD_GRAY_BLOCK_BYTES (64 pixels = 8 mask bytes). */
         unsigned b0 = offset >> 3, b1 = (offset + length) >> 3;
-        for (unsigned bi = b0; bi < b1; ++bi)
+        for (unsigned bi = b0; bi < b1; bi += 8u)
         {
-            uint8_t bits = fast_erased_mask[bi];
-            if (!bits) continue;
-            fast_erased_mask[bi] = 0;
-            unsigned base = bi << 3;
+            uint32_t m0, m1;
+            memcpy(&m0, fast_erased_mask + bi, 4u);
+            memcpy(&m1, fast_erased_mask + bi + 4u, 4u);
+            if (!(m0 | m1)) continue;
+            memcpy(fast_erased_mask + bi, &zero, 4u);
+            memcpy(fast_erased_mask + bi + 4u, &zero, 4u);
             bool block_marked = false;
-            for (unsigned k = 0; k < 8u; ++k)
+            uint32_t words[2] = {m0, m1};
+            for (unsigned wi = 0; wi < 2u; ++wi)
             {
-                if (!(bits & (1u << k))) continue;
-                unsigned idx = base + k;
-                uint8_t cur = mixed[idx];
-                if (cur == 0xffu)
+                uint32_t mw = words[wi];
+                if (!mw) continue;
+                unsigned wbase = (bi + wi * 4u) << 3;
+                if (mw == 0xffffffffu)
                 {
-                    mixed[idx] = slot;
-                    ++polished;
-                    if (!block_marked)
+                    for (unsigned off = 0; off < 32u; off += 4u)
                     {
-                        epd_gray_mark(&frame_dirty, idx);
+                        uint32_t cur4;
+                        memcpy(&cur4, mixed + wbase + off, 4u);
+                        if (cur4 == 0xffffffffu)
+                        {
+                            memcpy(mixed + wbase + off, &slot4, 4u);
+                            polished += 4u;
+                            block_marked = true;
+                        }
+                        else if ((cur4 & 0xf0u) == 0xf0u ||
+                                 (cur4 & 0x0000f000u) == 0x0000f000u ||
+                                 (cur4 & 0x00f00000u) == 0x00f00000u ||
+                                 (cur4 & 0xf0000000u) == 0xf0000000u)
+                        {
+                            for (unsigned k = 0; k < 4u; ++k)
+                            {
+                                uint8_t cur = mixed[wbase + off + k];
+                                if (cur == 0xffu)
+                                {
+                                    mixed[wbase + off + k] = slot;
+                                    ++polished;
+                                    block_marked = true;
+                                }
+                                else if ((cur >> 4) == 15u && (cur & 15u) > 0u)
+                                {
+                                    uint8_t reset_pair = (uint8_t)(cur & 15u);
+                                    mixed[wbase + off + k] = reset_pair;
+                                    present_pairs[reset_pair] = 1u;
+                                    block_marked = true;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                while (mw)
+                {
+                    unsigned bit = (unsigned)__builtin_ctz(mw);
+                    mw &= mw - 1u;
+                    unsigned idx = wbase + bit;
+                    uint8_t cur = mixed[idx];
+                    if (cur == 0xffu)
+                    {
+                        mixed[idx] = slot;
+                        ++polished;
                         block_marked = true;
                     }
-                }
-                else if ((cur >> 4) == 15u && (cur & 15u) > 0u && (cur & 15u) < 15u)
-                {
-                    /* Fast-erased pixels landing on a non-white gray (e.g. #EEEEEE
-                     * card/dock surface) may retain residual dark pigment. Re-seed
-                     * source to 0 so GL16 drives a full W->B->gray reset instead of
-                     * a white-to-light-gray nudge that bakes the ghost in. */
-                    uint8_t reset_pair = (uint8_t)(cur & 15u);
-                    mixed[idx] = reset_pair;
-                    present_pairs[reset_pair] = 1u;
-                    if (!block_marked)
+                    else if ((cur >> 4) == 15u && (cur & 15u) > 0u)
                     {
-                        epd_gray_mark(&frame_dirty, idx);
+                        /* Fast-erased pixels landing on a non-white gray (e.g. #EEEEEE
+                         * card/dock surface) may retain residual dark pigment. Re-seed
+                         * source to 0 so GL16 drives a full W->B->gray reset instead of
+                         * a white-to-light-gray nudge that bakes the ghost in. */
+                        uint8_t reset_pair = (uint8_t)(cur & 15u);
+                        mixed[idx] = reset_pair;
+                        present_pairs[reset_pair] = 1u;
                         block_marked = true;
                     }
                 }
             }
+            if (block_marked)
+                epd_gray_mark(&frame_dirty, bi << 3);
         }
     }
     memset(&fast_polish_dirty, 0, sizeof(fast_polish_dirty));
@@ -1117,7 +1162,8 @@ static void finish_pipe_request(void)
          * lock/screen-switch abort) so the very next GL16 frame still polishes
          * every pixel physically fast-erased on the glass. */
         pipe_retire_blocks(true, 0u);
-        fast_depol_budget += 4u;
+        if ((uint32_t)pipe_drive_b + (uint32_t)pipe_pre_b != (uint32_t)pipe_drive_w)
+            fast_depol_budget += 4u;
         request_timing.commit += rt_tick_get() - started;
         frame_succeeded = true;
     }
@@ -1483,6 +1529,17 @@ void epd_display_queue_chunk(const void *pixels, uint32_t stride, bool first, bo
 void epd_display_set_pending(bool value) { pending = value; }
 void epd_panel_resume(void) { resume_pending = true; }
 bool epd_panel_last_frame_succeeded(void) { return frame_succeeded; }
+void epd_panel_get_stats(uint32_t *full_count, uint32_t *partial_count, uint32_t *error_count)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    uint32_t full = panel_stats.gc + panel_stats.init;
+    uint32_t partial = panel_stats.gl + panel_stats.input + panel_stats.other;
+    uint32_t errs = panel_stats.errors;
+    rt_hw_interrupt_enable(level);
+    if (full_count) *full_count = full;
+    if (partial_count) *partial_count = partial;
+    if (error_count) *error_count = errs;
+}
 bool epd_panel_idle(void)
 {
     rt_base_t level = rt_hw_interrupt_disable();
@@ -1527,14 +1584,55 @@ bool epd_display_prepared_in_flight(void) { return prepared_in_flight; }
 static EPD_GRAY_HOT void prepare_portrait_unaligned(const uint8_t *pixels, uint32_t stride,
                                        uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
+    /* Tile portrait L8 -> panel (y, 683-x) in 16x8 blocks so PSRAM writes stay
+     * sequential along y per panel row instead of striding 608 B per pixel. */
+    enum { TILE_W = 16u, TILE_H = 8u };
+    uint8_t tile[TILE_W][TILE_H];
     uint8_t *valid = prepared_pixels + EPD_GRAY_BYTES / 2u;
-    for (unsigned y = y0; y <= y1; ++y)
+    for (unsigned ty = y0; ty <= y1; ty += TILE_H)
     {
-        const uint8_t *row = pixels + (uint32_t)(y - y0) * stride;
-        for (unsigned x = x0; x <= x1; ++x)
+        unsigned height = (unsigned)y1 - ty + 1u;
+        if (height > TILE_H) height = TILE_H;
+        for (unsigned tx = x0; tx <= x1; tx += TILE_W)
         {
-            epd_gray_prepare_pixel(prepared_pixels, valid,
-                                   (PANEL_HEIGHT - 1u - x) * PANEL_WIDTH + y, row[x - x0] >> 4);
+            unsigned width = (unsigned)x1 - tx + 1u;
+            if (width > TILE_W) width = TILE_W;
+            const uint8_t *src = pixels + (ty - y0) * stride + (tx - x0);
+            for (unsigned y = 0; y < height; ++y)
+            {
+                const uint8_t *row = src + y * stride;
+                unsigned x = 0;
+                for (; x + 4u <= width; x += 4u)
+                {
+                    uint32_t w;
+                    memcpy(&w, row + x, sizeof(w));
+                    w = (w >> 4) & 0x0f0f0f0fu;
+                    tile[x][y]      = (uint8_t)w;
+                    tile[x + 1u][y] = (uint8_t)(w >> 8);
+                    tile[x + 2u][y] = (uint8_t)(w >> 16);
+                    tile[x + 3u][y] = (uint8_t)(w >> 24);
+                }
+                for (; x < width; ++x) tile[x][y] = row[x] >> 4;
+            }
+            for (unsigned x = 0; x < width; ++x)
+            {
+                unsigned base = (PANEL_HEIGHT - 1u - tx - x) * PANEL_WIDTH + ty;
+                const uint8_t *col = tile[x];
+                unsigned y = 0;
+                if ((base & 1u) && y < height)
+                {
+                    epd_gray_prepare_pixel(prepared_pixels, valid, base, col[0]);
+                    ++y;
+                }
+                for (; y + 2u <= height; y += 2u)
+                {
+                    unsigned off = base + y;
+                    prepared_pixels[off >> 1] = (uint8_t)(col[y] | (col[y + 1u] << 4));
+                    valid[off >> 3] |= (uint8_t)(3u << (off & 7u));
+                }
+                if (y < height)
+                    epd_gray_prepare_pixel(prepared_pixels, valid, base + y, col[y]);
+            }
         }
     }
 }

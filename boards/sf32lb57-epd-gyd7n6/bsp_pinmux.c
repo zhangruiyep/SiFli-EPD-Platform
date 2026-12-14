@@ -31,8 +31,10 @@ void bsp_wifi_connect_bus(void)
 {
     for (unsigned i = 0; i < sizeof(wifi_bus) / sizeof(wifi_bus[0]); ++i)
     {
-        HAL_PIN_SetMode(PAD_PA12 + i, 1, PIN_DIGITAL_IO_NORMAL);
-        HAL_PIN_Set(PAD_PA12 + i, wifi_bus[i], wifi_bus[i] == SD1_CLK ? PIN_NOPULL : PIN_PULLUP, 1);
+        unsigned pad = PAD_PA12 + i;
+        HAL_PIN_SetMode(pad, 1, PIN_DIGITAL_IO_NORMAL);
+        HAL_PIN_Set(pad, wifi_bus[i], wifi_bus[i] == SD1_CLK ? PIN_NOPULL : PIN_PULLUP, 1);
+        HAL_PIN_SetDS(pad, PIN_DS_8MA);
     }
 }
 

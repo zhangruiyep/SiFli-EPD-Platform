@@ -11,11 +11,15 @@ static int wlan_schedule_init(void)
     tcpip_priority = base;
     sdio_oobirq_priority = rwnx_wifi_priority = base - 2;
     sdio_datrx_priority = rwnx_timer_priority = base - 1;
-    fhost_cntrl_priority = fhost_rx_priority = base - 1;
-    fhost_wpa_priority = fhost_tcpack_priority = base;
-    fhost_tx_priority = rwnx_apm_priority = base + 1;
+    fhost_rx_priority = base - 1;
+    fhost_tx_priority = fhost_tcpack_priority = base;
+    fhost_cntrl_priority = rwnx_apm_priority = base + 1;
+    fhost_wpa_priority = base + 2;
     sdio_pwrclt_priority = base + 3;
     cli_cmd_priority = base + 10;
+    /* Direct core-locking RX runs lwIP tcp_input on fhost_rx's stack. */
+    fhost_rx_stack_size = 4096;
+    rwnx_timer_stack_size = 2048;
     /* Native AP setup used 95% of its default 1 KiB command stack. */
     cli_cmd_stack_size = 2048;
     /* SDIO sleep and wake run through the host command and logging callbacks. */

@@ -25,7 +25,8 @@
     X(mode_list) X(mode_one) X(mode_shuffle) X(timer_off) X(timer_15) X(timer_30) \
     X(timer_60) X(timer_track) X(err_memory) X(err_storage) X(err_format) \
     X(err_open) X(err_decode) X(err_output) X(err_save) X(err_path) X(err_limit) \
-    X(more) X(details) X(choose_playlist) X(clear_confirm) X(volume_title)
+    X(more) X(details) X(choose_playlist) X(clear_confirm) X(volume_title) \
+    X(lyrics) X(lyrics_badge) X(no_lyrics) X(lyrics_tap)
 #define TEXT_ENUM(key) T_##key,
 typedef enum { T_none, MUSIC_TEXTS(TEXT_ENUM) } text_id_t;
 #undef TEXT_ENUM
@@ -38,7 +39,7 @@ typedef enum { A_VIEW, A_SD, A_FLASH, A_SEARCH, A_RESET, A_PAGE_PREV, A_PAGE_NEX
     A_SAVE, A_IMPORT, A_CLEAR, A_PREV, A_PLAY, A_NEXT, A_STOP, A_MODE, A_TIMER,
     A_CANCEL, A_CONFIRM, A_INSERT, A_APPEND, A_FAVORITE, A_REMOVE, A_UP, A_DOWN,
     A_SET_MODE, A_SET_TIMER, A_VOLUME_DOWN, A_VOLUME_UP,
-    A_MORE, A_DETAILS, A_VOLUME, A_ROW_MENU, A_CLEAR_CONFIRM, A_COVER } action_t;
+    A_MORE, A_DETAILS, A_VOLUME, A_ROW_MENU, A_CLEAR_CONFIRM, A_COVER, A_LYRICS } action_t;
 
 typedef struct music_page music_page_t;
 typedef struct {
@@ -57,6 +58,8 @@ struct music_page {
     lv_obj_t *dialog_card, *details, *volume_slider, *volume_rail, *progress_rail;
     bool picking_playlist, volume_dragging, layout_dirty, mini_shown, layout_has_rows, layout_has_filter;
     lv_obj_t *track, *artist, *cover, *elapsed, *progress, *volume_label;
+    lv_obj_t *lyric_preview, *lyrics_stage, *lyrics_header, *lyrics_rule, *lyric_active_pill;
+    lv_obj_t *lyric_rows[MUSIC_LYRIC_WINDOW];
     lv_obj_t *dialog, *dialog_title, *dialog_hint, *dialog_status, *input, *keyboard;
     button_t buttons[48];
     unsigned button_count, base_buttons;
@@ -70,6 +73,9 @@ struct music_page {
     uint32_t locale_revision, scale_revision, rendered_revision, rendered_content, rendered_list, rendered_result;
     uint32_t requested_list, request_result, operation_result, progress_tick, seek_id, seek_duration, list_tick;
     uint32_t shown_id, shown_duration, shown_position, layout_track_id;
+    uint32_t shown_lyrics_rev, shown_lyrics_track;
+    int32_t shown_lyric_index;
+    music_lyric_window_t lyric_window;
     uint32_t cover_revision, cover_id;
     music_cover_image_t cover_image;
     lv_image_dsc_t cover_descriptor;
@@ -77,6 +83,7 @@ struct music_page {
     size_t count, total, selected_index;
     bool foreground, stopped, force, text_retry, list_pending, operation_pending, import_pending, save_pending;
     bool shown_estimated;
+    bool lyrics_mode, layout_lyrics_view, layout_has_lyrics;
     bool seek_dragging, cover_checked, folder_initialized;
     rt_err_t content_error;
     char folder[STORAGE_PATH_MAX], launch_path[STORAGE_PATH_MAX];
@@ -294,8 +301,50 @@ static void play_hero_draw(lv_event_t *event)
     }
 }
 
+static void lyrics_toggle_event(lv_event_t *event)
+{
+    music_page_t *page = lv_event_get_user_data(event);
+    if (!page || page->stopped || !page->foreground || page->dialog || page->view != VIEW_NOW) return;
+    if (!page->snapshot.has_lyrics) return;
+    page->lyrics_mode = !page->lyrics_mode;
+    page->layout_dirty = true;
+    page->force = true;
+    render(page);
+}
+
+static void lyrics_button_style(button_t *item)
+{
+    if (!item || !item->page || item->action != A_LYRICS) return;
+    bool has = item->page->snapshot.has_lyrics;
+    bool active = has && item->page->lyrics_mode;
+    lv_obj_set_style_radius(item->object, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(item->object, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(item->object, active ? lv_color_hex(0x181818) : lv_color_white(), 0);
+    lv_obj_set_style_bg_color(item->object, active ? lv_color_hex(0x333333) : lv_color_hex(0xEAEAEA), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(item->object, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(item->object, has ? epd_ui_px(2) : 1, 0);
+    lv_obj_set_style_border_color(item->object, has ? lv_color_hex(0x181818) : lv_color_hex(0xBBBBBB), 0);
+    lv_obj_set_style_border_width(item->object, has ? epd_ui_px(2) : 1, LV_STATE_PRESSED);
+    lv_obj_set_style_text_color(item->label, active ? lv_color_white() :
+                                has ? lv_color_hex(0x181818) : lv_color_hex(0x999999), 0);
+}
+
 static void button_box(button_t *item, int x, int y, int width, int height)
 {
+    if (item->action == A_LYRICS && item->page->view == VIEW_NOW) {
+        int pw = LV_MIN(width, epd_ui_px(60));
+        int ph = LV_MIN(height, epd_ui_px(40));
+        box(item->object, x + (width - pw) / 2, y + (height - ph) / 2, pw, ph);
+        lv_obj_set_ext_click_area(item->object, epd_ui_px(14));
+        const lv_font_t *bf = epd_app_font_style(EPD_FONT_SMALL, EPD_FONT_STYLE_BOLD);
+        lv_obj_set_style_text_font(item->label, bf, 0);
+        lv_obj_set_width(item->label, pw - epd_ui_px(6));
+        lv_obj_set_height(item->label, LV_SIZE_CONTENT);
+        lv_obj_set_style_text_align(item->label, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_center(item->label);
+        lyrics_button_style(item);
+        return;
+    }
     box(item->object, x, y, width, height);
     if (item->action == A_PLAY && item->page->view == VIEW_NOW) {
         lv_obj_set_style_bg_color(item->object, lv_color_black(), 0);
@@ -416,30 +465,115 @@ static void layout(music_page_t *page)
             action_box(page, A_NEXT, 0, width - touch, (mini_h - touch) / 2, touch, touch);
         }
     } else {
+        bool has_lyrics = page->snapshot.has_lyrics;
+        bool show_lyrics = page->lyrics_mode && has_lyrics;
+        page->layout_lyrics_view = show_lyrics;
+        page->layout_has_lyrics = has_lyrics;
+
         lv_point_t title_size;
         lv_text_get_size(&title_size, lv_label_get_text(page->track), epd_app_font_role(EPD_FONT_TITLE),
                         0, 0, width, LV_TEXT_FLAG_NONE);
         int title_height = LV_MIN(line_height(EPD_FONT_TITLE) * 2, LV_MAX(title_size.y, line_height(EPD_FONT_TITLE)));
         int main_height = epd_ui_touch(128);
-        int fixed = title_height + 4 * line + main_height + touch * 2 + gap * 9;
-        int cover_size = LV_MIN(epd_ui_px(320), LV_MAX(180, height - fixed));
-        int y = gap;
-        box(page->cover_frame, (width - cover_size) / 2, y, cover_size, cover_size);
-        lv_obj_set_style_radius(page->cover_frame, epd_ui_px(28), 0);
-        lv_image_set_src(page->placeholder, music_icon(MUSIC_ICON_MUSIC_LARGE, epd_ui_scale_percent()));
-        lv_obj_center(page->placeholder);
-        visible(page->placeholder, !page->cover_image.pixels);
-        if (page->cover_image.pixels) {
-            lv_obj_set_size(page->cover, cover_size - 2, cover_size - 2);
-            lv_obj_center(page->cover);
+        int bottom_h = touch + gap + line + gap + main_height + gap + touch + gap + line;
+        int stage_h = LV_MAX(epd_ui_px(260), height - bottom_h - gap * 2);
+
+        visible(page->cover_frame, !show_lyrics);
+        visible(page->track, !show_lyrics);
+        visible(page->artist, !show_lyrics);
+        visible(page->lyric_preview, !show_lyrics && has_lyrics);
+        visible(page->lyrics_stage, show_lyrics);
+
+        if (!show_lyrics) {
+            int body_line = line_height(EPD_FONT_BODY);
+            int preview_h = has_lyrics ? body_line * 2 + epd_ui_px(8) : 0;
+            int text_block = title_height + line + (has_lyrics ? gap + preview_h : 0);
+            int max_cover = has_lyrics ? epd_ui_px(268) : epd_ui_px(320);
+            int cover_size = LV_MIN(max_cover, LV_MAX(epd_ui_px(156), stage_h - text_block - gap * 3));
+            int total_stage = cover_size + gap * 2 + text_block;
+            int y = gap + LV_MAX(0, (stage_h - total_stage) / 2);
+
+            box(page->cover_frame, (width - cover_size) / 2, y, cover_size, cover_size);
+            lv_obj_set_style_radius(page->cover_frame, epd_ui_px(28), 0);
+            lv_image_set_src(page->placeholder, music_icon(MUSIC_ICON_MUSIC_LARGE, epd_ui_scale_percent()));
+            lv_obj_center(page->placeholder);
+            visible(page->placeholder, !page->cover_image.pixels);
+            if (page->cover_image.pixels) {
+                lv_obj_set_size(page->cover, cover_size - 2, cover_size - 2);
+                lv_obj_center(page->cover);
+            }
+            y += cover_size + gap * 2;
+            label_box(page->track, 0, y, width, title_height, EPD_FONT_TITLE);
+            lv_obj_set_style_text_align(page->track, LV_TEXT_ALIGN_CENTER, 0);
+            y += title_height;
+            label_box(page->artist, 0, y, width, line, EPD_FONT_SMALL);
+            lv_obj_set_style_text_align(page->artist, LV_TEXT_ALIGN_CENTER, 0);
+            if (has_lyrics && page->lyric_preview) {
+                y += line + gap;
+                label_box(page->lyric_preview, gap, y, width - gap * 2, preview_h, EPD_FONT_BODY);
+                lv_label_set_long_mode(page->lyric_preview, LV_LABEL_LONG_WRAP);
+                lv_obj_set_style_text_align(page->lyric_preview, LV_TEXT_ALIGN_CENTER, 0);
+                lv_obj_set_style_text_line_space(page->lyric_preview, epd_ui_px(4), 0);
+            }
+        } else if (page->lyrics_stage) {
+            box(page->lyrics_stage, 0, gap, width, stage_h);
+            int hdr_h = line_height(EPD_FONT_BODY);
+            label_box(page->lyrics_header, gap, 0, width - gap * 2, hdr_h, EPD_FONT_BODY);
+            lv_obj_set_style_text_font(page->lyrics_header, epd_app_font_style(EPD_FONT_BODY, EPD_FONT_STYLE_BOLD), 0);
+            lv_obj_set_style_text_align(page->lyrics_header, LV_TEXT_ALIGN_CENTER, 0);
+            box(page->lyrics_rule, epd_ui_px(32), hdr_h + epd_ui_px(8), width - epd_ui_px(64), 1);
+
+            int view_y = hdr_h + epd_ui_px(18);
+            int view_h = LV_MAX(epd_ui_px(200), stage_h - view_y - epd_ui_px(6));
+            int body_line = line_height(EPD_FONT_BODY);
+            int active_h = LV_MIN(body_line * 3 + epd_ui_px(20), view_h * 32 / 100);
+            int near_h = LV_MIN(line * 2 + epd_ui_px(6), view_h * 16 / 100);
+            int far_h = LV_MIN(line * 2, view_h * 14 / 100);
+            int row_gap = LV_MAX(epd_ui_px(6), (view_h - active_h - near_h * 2 - far_h * 2) / 5);
+            int stack_h = far_h * 2 + near_h * 2 + active_h + row_gap * 4;
+            int ry = view_y + LV_MAX(0, (view_h - stack_h) / 2);
+            int text_w = width - epd_ui_px(32);
+
+            label_box(page->lyric_rows[0], epd_ui_px(16), ry, text_w, far_h, EPD_FONT_SMALL);
+            lv_obj_set_style_text_color(page->lyric_rows[0], lv_color_hex(0x999999), 0);
+            lv_obj_set_style_text_align(page->lyric_rows[0], LV_TEXT_ALIGN_CENTER, 0);
+            lv_label_set_long_mode(page->lyric_rows[0], LV_LABEL_LONG_WRAP);
+            ry += far_h + row_gap;
+
+            label_box(page->lyric_rows[1], epd_ui_px(16), ry, text_w, near_h, EPD_FONT_SMALL);
+            lv_obj_set_style_text_color(page->lyric_rows[1], lv_color_hex(0x555555), 0);
+            lv_obj_set_style_text_align(page->lyric_rows[1], LV_TEXT_ALIGN_CENTER, 0);
+            lv_label_set_long_mode(page->lyric_rows[1], LV_LABEL_LONG_WRAP);
+            ry += near_h + row_gap;
+
+            box(page->lyric_active_pill, gap, ry, width - gap * 2, active_h);
+            lv_obj_set_style_radius(page->lyric_active_pill, epd_ui_px(20), 0);
+            lv_obj_set_style_bg_color(page->lyric_active_pill, lv_color_hex(0xEFEFEF), 0);
+            lv_obj_set_style_bg_opa(page->lyric_active_pill, LV_OPA_COVER, 0);
+            const lv_font_t *active_f = epd_app_font_style(EPD_FONT_BODY, EPD_FONT_STYLE_BOLD);
+            lv_obj_set_style_text_font(page->lyric_rows[2], active_f, 0);
+            lv_obj_set_style_text_color(page->lyric_rows[2], lv_color_black(), 0);
+            lv_obj_set_style_text_align(page->lyric_rows[2], LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_text_line_space(page->lyric_rows[2], epd_ui_px(4), 0);
+            lv_label_set_long_mode(page->lyric_rows[2], LV_LABEL_LONG_WRAP);
+            lv_obj_set_width(page->lyric_rows[2], width - gap * 2 - epd_ui_px(32));
+            lv_obj_set_height(page->lyric_rows[2], LV_SIZE_CONTENT);
+            lv_obj_center(page->lyric_rows[2]);
+            ry += active_h + row_gap;
+
+            label_box(page->lyric_rows[3], epd_ui_px(16), ry, text_w, near_h, EPD_FONT_SMALL);
+            lv_obj_set_style_text_color(page->lyric_rows[3], lv_color_hex(0x555555), 0);
+            lv_obj_set_style_text_align(page->lyric_rows[3], LV_TEXT_ALIGN_CENTER, 0);
+            lv_label_set_long_mode(page->lyric_rows[3], LV_LABEL_LONG_WRAP);
+            ry += near_h + row_gap;
+
+            label_box(page->lyric_rows[4], epd_ui_px(16), ry, text_w, far_h, EPD_FONT_SMALL);
+            lv_obj_set_style_text_color(page->lyric_rows[4], lv_color_hex(0x999999), 0);
+            lv_obj_set_style_text_align(page->lyric_rows[4], LV_TEXT_ALIGN_CENTER, 0);
+            lv_label_set_long_mode(page->lyric_rows[4], LV_LABEL_LONG_WRAP);
         }
-        y += cover_size + gap * 2;
-        label_box(page->track, 0, y, width, title_height, EPD_FONT_TITLE);
-        lv_obj_set_style_text_align(page->track, LV_TEXT_ALIGN_CENTER, 0);
-        y += title_height;
-        label_box(page->artist, 0, y, width, line, EPD_FONT_SMALL);
-        lv_obj_set_style_text_align(page->artist, LV_TEXT_ALIGN_CENTER, 0);
-        y += line + gap * 2;
+
+        int y = gap + stage_h + gap;
         int rail = epd_ui_px(16), slider_pad = (touch - rail) / 2;
         box(page->progress_rail, gap, y + slider_pad, width - gap * 2, rail);
         lv_obj_set_style_bg_color(page->progress_rail, lv_color_white(), 0);
@@ -462,9 +596,12 @@ static void layout(music_page_t *page)
         action_box(page, A_NEXT, 0, width / 2 + play / 2 + gap, y + (main_height - side) / 2, side, side);
         action_box(page, A_VIEW, VIEW_QUEUE, width - touch, y + (main_height - touch) / 2, touch, touch);
         y += main_height + gap;
-        action_box(page, A_VOLUME, 0, width / 2 - touch * 2, y, touch, touch);
-        action_box(page, A_TIMER, 0, (width - touch) / 2, y, touch, touch);
-        action_box(page, A_MORE, 0, width / 2 + touch, y, touch, touch);
+        int sec_step = LV_MIN(epd_ui_px(124), (width - touch) / 3);
+        int sec_x = (width - (3 * sec_step + touch)) / 2;
+        action_box(page, A_VOLUME, 0, sec_x, y, touch, touch);
+        action_box(page, A_LYRICS, 0, sec_x + sec_step, y, touch, touch);
+        action_box(page, A_TIMER, 0, sec_x + 2 * sec_step, y, touch, touch);
+        action_box(page, A_MORE, 0, sec_x + 3 * sec_step, y, touch, touch);
         y += touch + gap;
         label_box(page->status, 0, y, width, LV_MAX(line, height - y), EPD_FONT_SMALL);
         lv_obj_set_style_text_align(page->status, LV_TEXT_ALIGN_CENTER, 0);
@@ -979,6 +1116,38 @@ static void volume_event(lv_event_t *event)
     }
 }
 
+static void lyrics_apply_window(music_page_t *page, const music_lyric_window_t *win)
+{
+    if (!page || page->view != VIEW_NOW) return;
+    if (!win || !win->has_lyrics) {
+        if (page->lyric_preview) set_text(page, page->lyric_preview, "");
+        for (unsigned i = 0; i < MUSIC_LYRIC_WINDOW; ++i)
+            if (page->lyric_rows[i]) set_text(page, page->lyric_rows[i], "");
+        return;
+    }
+
+    const char *active_line = win->lines[2];
+    bool intro = win->active < 0;
+    bool interlude = !intro && active_line[0] == 0;
+    const char *center_text = (intro || interlude) ? "♪ ···" : active_line;
+
+    if (page->lyric_preview) {
+        const char *preview = (!intro && !interlude) ? active_line :
+                              (win->lines[3][0] ? win->lines[3] : text(T_lyrics_tap));
+        lv_obj_set_style_text_color(page->lyric_preview,
+                                    (!intro && !interlude) ? lv_color_hex(0x181818) : lv_color_hex(0x666666), 0);
+        set_text(page, page->lyric_preview, preview);
+    }
+    for (unsigned i = 0; i < MUSIC_LYRIC_WINDOW; ++i) {
+        if (!page->lyric_rows[i]) continue;
+        set_text(page, page->lyric_rows[i], i == 2 ? center_text : win->lines[i]);
+    }
+    if (page->lyric_rows[2] && page->lyric_active_pill) {
+        lv_obj_update_layout(page->lyric_rows[2]);
+        lv_obj_center(page->lyric_rows[2]);
+    }
+}
+
 static void slider_event(lv_event_t *event)
 {
     music_page_t *page = lv_event_get_user_data(event);
@@ -1006,6 +1175,13 @@ static void slider_event(lv_event_t *event)
         }
         command.id = page->seek_id;
         command.value = (int32_t)target;
+        if (page->snapshot.has_lyrics &&
+            music_lyrics_read_window_at(page->seek_id, (uint32_t)target * 1000u, &page->lyric_window)) {
+            epd_app_status_begin();
+            lyrics_apply_window(page, &page->lyric_window);
+            epd_app_status_end();
+            page->shown_lyric_index = page->lyric_window.active;
+        }
         submit(page, &command);
         render(page);
     } else if (code == LV_EVENT_PRESS_LOST && *dragging) {
@@ -1053,6 +1229,8 @@ static void show_view(music_page_t *page, view_kind_t view)
     page->breadcrumb_bar = page->breadcrumb = page->page_number = NULL;
     page->track = page->artist = page->elapsed = page->duration = NULL;
     page->cover = page->cover_frame = page->placeholder = NULL;
+    page->lyric_preview = page->lyrics_stage = page->lyrics_header = page->lyrics_rule = page->lyric_active_pill = NULL;
+    memset(page->lyric_rows, 0, sizeof(page->lyric_rows));
     page->progress = page->volume_label = NULL;
     page->mini = page->mini_title = page->mini_artist = NULL;
     memset(page->rows, 0, sizeof(page->rows));
@@ -1060,6 +1238,9 @@ static void show_view(music_page_t *page, view_kind_t view)
     memset(page->row_icons, 0, sizeof(page->row_icons));
     page->seek_dragging = false;
     page->shown_position = UINT32_MAX;
+    page->shown_lyrics_track = 0;
+    page->shown_lyrics_rev = 0;
+    page->shown_lyric_index = INT32_MIN;
     if (is_list(view)) {
         if (view != VIEW_QUEUE && !page->picking_playlist) {
             for (int i = VIEW_FILES; i <= VIEW_PLAYLISTS; ++i) {
@@ -1122,12 +1303,37 @@ static void show_view(music_page_t *page, view_kind_t view)
         lv_obj_set_style_border_width(page->cover_frame, 1, 0);
         lv_obj_set_style_border_color(page->cover_frame, lv_color_hex(0x666666), 0);
         lv_obj_set_style_clip_corner(page->cover_frame, true, 0);
+        lv_obj_add_flag(page->cover_frame, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(page->cover_frame, lyrics_toggle_event, LV_EVENT_SHORT_CLICKED, page);
         page->placeholder = icon(page->cover_frame, MUSIC_ICON_MUSIC_LARGE);
         page->cover = lv_image_create(page->cover_frame);
         lv_image_set_inner_align(page->cover, LV_IMAGE_ALIGN_COVER);
+        lv_obj_remove_flag(page->cover, LV_OBJ_FLAG_CLICKABLE);
         visible(page->cover, false);
         page->track = label(page->body, 0, 0, 620, 110);
         page->artist = label(page->body, 0, 0, 620, 40);
+        page->lyric_preview = label(page->body, 0, 0, 620, 72);
+        lv_obj_add_flag(page->lyric_preview, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(page->lyric_preview, lyrics_toggle_event, LV_EVENT_SHORT_CLICKED, page);
+        visible(page->lyric_preview, false);
+
+        page->lyrics_stage = surface(page->body);
+        lv_obj_add_flag(page->lyrics_stage, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(page->lyrics_stage, lyrics_toggle_event, LV_EVENT_SHORT_CLICKED, page);
+        page->lyrics_header = label(page->lyrics_stage, 0, 0, 620, 40);
+        lv_obj_remove_flag(page->lyrics_header, LV_OBJ_FLAG_CLICKABLE);
+        page->lyrics_rule = surface(page->lyrics_stage);
+        lv_obj_set_style_bg_color(page->lyrics_rule, lv_color_hex(0xDDDDDD), 0);
+        lv_obj_remove_flag(page->lyrics_rule, LV_OBJ_FLAG_CLICKABLE);
+        page->lyric_active_pill = surface(page->lyrics_stage);
+        lv_obj_remove_flag(page->lyric_active_pill, LV_OBJ_FLAG_CLICKABLE);
+        for (unsigned i = 0; i < MUSIC_LYRIC_WINDOW; ++i) {
+            lv_obj_t *parent_obj = (i == 2) ? page->lyric_active_pill : page->lyrics_stage;
+            page->lyric_rows[i] = label(parent_obj, 0, 0, 580, 64);
+            lv_obj_remove_flag(page->lyric_rows[i], LV_OBJ_FLAG_CLICKABLE);
+        }
+        visible(page->lyrics_stage, false);
+
         page->elapsed = label(page->body, 0, 0, 280, 40);
         page->duration = label(page->body, 0, 0, 280, 40);
         page->progress_rail = surface(page->body);
@@ -1149,6 +1355,10 @@ static void show_view(music_page_t *page, view_kind_t view)
         icon_button(page, page->body, T_mode, A_MODE, 0, MUSIC_ICON_REPEAT, true);
         icon_button(page, page->body, T_queue, A_VIEW, VIEW_QUEUE, MUSIC_ICON_QUEUE, true);
         icon_button(page, page->body, T_volume_title, A_VOLUME, 0, MUSIC_ICON_VOLUME, true);
+        {
+            button_t *lrc_btn = button(page, page->body, 0, 0, 64, 64, T_lyrics_badge, A_LYRICS, 0);
+            plain_button(lrc_btn->object);
+        }
         icon_button(page, page->body, T_timer, A_TIMER, 0, MUSIC_ICON_TIMER, true);
         icon_button(page, page->body, T_more, A_MORE, 0, MUSIC_ICON_MORE, true);
         page->status = label(page->body, 0, 0, 620, 80);
@@ -1247,6 +1457,15 @@ static void action_event(lv_event_t *event)
     }
     case A_DETAILS: dialog_open(page, DIALOG_DETAILS); break;
     case A_VOLUME: dialog_open(page, DIALOG_VOLUME); break;
+    case A_LYRICS:
+        if (!page->snapshot.has_lyrics) {
+            epd_app_toast(text(T_no_lyrics), 1800);
+        } else {
+            page->lyrics_mode = !page->lyrics_mode;
+            page->layout_dirty = true;
+            page->force = true;
+        }
+        break;
     case A_ROW_MENU:
         if (!page->list_pending && value >= 0 && (size_t)value < page->count) {
             page->selected = page->displayed[value];
@@ -1351,6 +1570,9 @@ static void render(music_page_t *page)
     bool relayout = page->layout_dirty || page->locale_revision != locale ||
                     page->scale_revision != epd_ui_scale_revision() ||
                     page->layout_track_id != snapshot->current_id ||
+                    (page->view == VIEW_NOW &&
+                     (page->layout_lyrics_view != (page->lyrics_mode && snapshot->has_lyrics) ||
+                      page->layout_has_lyrics != snapshot->has_lyrics)) ||
                     (is_list(page->view) && page->mini_shown !=
                      (!page->picking_playlist && !!(snapshot->current_id || snapshot->current_path[0]))) ||
                     (page->dialog && force);
@@ -1388,6 +1610,7 @@ static void render(music_page_t *page)
                 title = timer_text(snapshot->timer_minutes);
                 visible(item->marker, snapshot->timer_minutes != 0);
             }
+            if (item->action == A_LYRICS) lyrics_button_style(item);
             const char *caption = item->action == A_VOLUME_DOWN ? "− 5%" :
                                   item->action == A_VOLUME_UP ? "+ 5%" :
                                   item->action == A_COVER ? (!strcmp(epd_locale_get(), "en_us") ? "Set as sleep cover" : "设为休眠封面") :
@@ -1462,6 +1685,12 @@ static void render(music_page_t *page)
             if (strcmp(lv_label_get_text(page->track), track)) relayout = true;
             set_text(page, page->track, track);
             set_text(page, page->artist, snapshot->artist);
+            if (page->lyrics_header) {
+                char hdr[272];
+                if (snapshot->artist[0]) snprintf(hdr, sizeof(hdr), "%.160s · %.95s", track, snapshot->artist);
+                else snprintf(hdr, sizeof(hdr), "%.160s", track);
+                set_text(page, page->lyrics_header, hdr);
+            }
             enabled(page->progress, !page->stopped && snapshot->can_seek && snapshot->current_id && snapshot->duration_seconds);
         }
         char message[STORAGE_PATH_MAX + 160];
@@ -1542,6 +1771,25 @@ static void render(music_page_t *page)
         page->shown_state = snapshot->state;
         page->shown_duration = snapshot->duration_seconds;
         page->shown_estimated = snapshot->duration_estimated;
+    }
+    if (page->view == VIEW_NOW && !page->seek_dragging &&
+        (force || snapshot->current_id != page->shown_lyrics_track ||
+         snapshot->lyrics_revision != page->shown_lyrics_rev ||
+         snapshot->lyric_index != page->shown_lyric_index)) {
+        if (snapshot->has_lyrics && snapshot->current_id)
+            music_lyrics_read_window(snapshot->current_id, snapshot->lyric_index, &page->lyric_window);
+        else {
+            memset(&page->lyric_window, 0, sizeof(page->lyric_window));
+            page->lyric_window.active = -1;
+        }
+        epd_app_status_begin();
+        lyrics_apply_window(page, &page->lyric_window);
+        epd_app_status_end();
+        if (!page->text_retry) {
+            page->shown_lyrics_track = snapshot->current_id;
+            page->shown_lyrics_rev = snapshot->lyrics_revision;
+            page->shown_lyric_index = snapshot->lyric_index;
+        }
     }
     if (!page->text_retry) {
         page->locale_revision = locale;

@@ -74,6 +74,16 @@ static startup_retirement_t startup_retirements[STARTUP_RETIREMENT_MAX] L2_RET_B
 L2_RET_BSS_SECT_END
 static struct { char app[GUI_APP_ID_MAX_LEN]; bool ready; } diagnostic;
 
+/* Retained PSRAM is outside the startup zero table. Clear on boot so random
+ * cold-boot bytes in startup_retirements cannot keep nav.timer armed forever. */
+static int navigation_retirement_init(void)
+{
+    memset(nav_old, 0, sizeof(nav_old));
+    memset(startup_retirements, 0, sizeof(startup_retirements));
+    return RT_EOK;
+}
+INIT_COMPONENT_EXPORT(navigation_retirement_init);
+
 static startup_retirement_t *startup_retirement_find(const char *id)
 {
     for (unsigned i = 0; i < STARTUP_RETIREMENT_MAX; ++i)

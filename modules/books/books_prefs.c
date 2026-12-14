@@ -11,6 +11,7 @@
 
 static books_prefs_t g_prefs;
 static bool g_prefs_loaded;
+static bool g_prefs_dirty;
 
 static uint64_t books_path_hash(const char *path)
 {
@@ -75,7 +76,14 @@ static void books_prefs_save(void)
     char path[128] = {0};
     if (!books_prefs_path(path, sizeof(path))) return;
     if (storage_changing() || !storage_app_available("books")) return;
-    (void)storage_file_replace(path, &g_prefs, sizeof(g_prefs));
+    if (storage_file_replace(path, &g_prefs, sizeof(g_prefs)) == RT_EOK)
+        g_prefs_dirty = false;
+}
+
+void books_prefs_flush(void)
+{
+    if (!g_prefs_dirty) return;
+    books_prefs_save();
 }
 
 const books_prefs_t *books_prefs_get(void)
@@ -105,7 +113,7 @@ void books_prefs_set_tap_zone(uint8_t zone)
     books_prefs_load();
     if (zone > BOOKS_TAP_SWIPE || g_prefs.tap_zone == zone) return;
     g_prefs.tap_zone = zone;
-    books_prefs_save();
+    g_prefs_dirty = true;
 }
 
 void books_prefs_set_key_swap(bool swap)
@@ -114,7 +122,7 @@ void books_prefs_set_key_swap(bool swap)
     uint8_t v = swap ? 1u : 0u;
     if (g_prefs.key_swap == v) return;
     g_prefs.key_swap = v;
-    books_prefs_save();
+    g_prefs_dirty = true;
 }
 
 void books_prefs_set_chrome(uint8_t mode)
@@ -122,7 +130,7 @@ void books_prefs_set_chrome(uint8_t mode)
     books_prefs_load();
     if (mode > BOOKS_CHROME_PURE || g_prefs.chrome_mode == mode) return;
     g_prefs.chrome_mode = mode;
-    books_prefs_save();
+    g_prefs_dirty = true;
 }
 
 int books_prefs_pin_rank(const char *path)

@@ -187,146 +187,27 @@ static bool filter_accepts(uint8_t filter, const char *name, bool is_dir)
     return true;
 }
 
-/* Crisp geometric vector icons for volumes & 5 file types (ZERO EMOJI!) */
-static void draw_volume_emblem(lv_event_t *event)
+/* MingCute 1:1 native icons for storage volumes & file types */
+static const lv_image_dsc_t *files_kind_icon(file_kind_t k)
 {
-    unsigned vol = (unsigned)(uintptr_t)lv_event_get_user_data(event);
-    lv_area_t a;
-    lv_obj_get_coords(lv_event_get_current_target_obj(event), &a);
-    lv_layer_t *layer = lv_event_get_layer(event);
-    int32_t cx = (a.x1 + a.x2) / 2, cy = (a.y1 + a.y2) / 2;
-    lv_draw_rect_dsc_t r;
-    lv_draw_rect_dsc_init(&r);
-    r.bg_opa = LV_OPA_TRANSP;
-    r.border_color = BLOOM_COLOR_INK;
-    r.border_width = 2;
-    r.radius = epd_ui_px(4);
-    lv_draw_line_dsc_t l;
-    lv_draw_line_dsc_init(&l);
-    l.color = BLOOM_COLOR_INK;
-    l.width = 2;
-    l.round_start = 1;
-    l.round_end = 1;
-    if (vol == STORAGE_FLASH)
+    switch (k)
     {
-        /* Flash IC chip silhouette */
-        int32_t hs = epd_ui_px(10);
-        lv_area_t box = {cx - hs, cy - hs, cx + hs, cy + hs};
-        lv_draw_rect(layer, &r, &box);
-        for (int i = -1; i <= 1; ++i)
-        {
-            int32_t off = i * epd_ui_px(6);
-            l.p1 = (lv_point_precise_t){cx + off, cy - hs - epd_ui_px(5)}; l.p2 = (lv_point_precise_t){cx + off, cy - hs}; lv_draw_line(layer, &l);
-            l.p1 = (lv_point_precise_t){cx + off, cy + hs}; l.p2 = (lv_point_precise_t){cx + off, cy + hs + epd_ui_px(5)}; lv_draw_line(layer, &l);
-            l.p1 = (lv_point_precise_t){cx - hs - epd_ui_px(5), cy + off}; l.p2 = (lv_point_precise_t){cx - hs, cy + off}; lv_draw_line(layer, &l);
-            l.p1 = (lv_point_precise_t){cx + hs, cy + off}; l.p2 = (lv_point_precise_t){cx + hs + epd_ui_px(5), cy + off}; lv_draw_line(layer, &l);
-        }
-    }
-    else
-    {
-        /* TF / SD Card outline with top-right notch & contact pins */
-        int32_t hw = epd_ui_px(10), hh = epd_ui_px(13);
-        lv_area_t box = {cx - hw, cy - hh, cx + hw, cy + hh};
-        lv_draw_rect(layer, &r, &box);
-        for (int i = 0; i < 3; ++i)
-        {
-            int32_t px = cx - epd_ui_px(5) + i * epd_ui_px(5);
-            l.p1 = (lv_point_precise_t){px, cy - hh + epd_ui_px(4)};
-            l.p2 = (lv_point_precise_t){px, cy - hh + epd_ui_px(10)};
-            lv_draw_line(layer, &l);
-        }
+    case FTYPE_DIR:   return &ui_icon_file_dir;
+    case FTYPE_BOOK:  return &ui_icon_file_book;
+    case FTYPE_IMAGE: return &ui_icon_file_image;
+    case FTYPE_AUDIO: return &ui_icon_cc_music;
+    case FTYPE_SAP:   return &ui_icon_settings_apps;
+    default:          return &ui_icon_file_doc;
     }
 }
 
-static void draw_file_kind_icon(lv_event_t *event)
+static void files_row_icon_update(lv_obj_t *badge, file_kind_t k)
 {
-    files_view_t *view = current ? current->feature : NULL;
-    unsigned idx = (unsigned)(uintptr_t)lv_event_get_user_data(event);
-    if (!view || idx >= FILE_ROWS) return;
-    file_kind_t k = view->choosing ? FTYPE_SAP : view->kinds[idx];
-    lv_area_t a;
-    lv_obj_get_coords(lv_event_get_current_target_obj(event), &a);
-    lv_layer_t *layer = lv_event_get_layer(event);
-    int32_t cx = (a.x1 + a.x2) / 2, cy = (a.y1 + a.y2) / 2;
-
-    lv_draw_rect_dsc_t r;
-    lv_draw_rect_dsc_init(&r);
-    r.bg_opa = LV_OPA_TRANSP;
-    r.border_color = BLOOM_COLOR_INK;
-    r.border_width = 2;
-    r.radius = epd_ui_px(4);
-
-    lv_draw_line_dsc_t l;
-    lv_draw_line_dsc_init(&l);
-    l.color = BLOOM_COLOR_INK;
-    l.width = 2;
-    l.round_start = 1;
-    l.round_end = 1;
-
-    if (k == FTYPE_DIR)
-    {
-        lv_area_t tab = {cx - epd_ui_px(13), cy - epd_ui_px(11), cx - epd_ui_px(2), cy - epd_ui_px(5)};
-        lv_draw_rect(layer, &r, &tab);
-        lv_area_t body = {cx - epd_ui_px(13), cy - epd_ui_px(6), cx + epd_ui_px(13), cy + epd_ui_px(11)};
-        r.bg_color = BLOOM_COLOR_PAPER; r.bg_opa = LV_OPA_COVER;
-        lv_draw_rect(layer, &r, &body);
-    }
-    else if (k == FTYPE_BOOK)
-    {
-        lv_area_t box = {cx - epd_ui_px(10), cy - epd_ui_px(12), cx + epd_ui_px(10), cy + epd_ui_px(12)};
-        lv_draw_rect(layer, &r, &box);
-        l.p1 = (lv_point_precise_t){cx - epd_ui_px(5), cy - epd_ui_px(11)};
-        l.p2 = (lv_point_precise_t){cx - epd_ui_px(5), cy + epd_ui_px(11)};
-        lv_draw_line(layer, &l);
-        l.p1 = (lv_point_precise_t){cx - epd_ui_px(1), cy - epd_ui_px(4)};
-        l.p2 = (lv_point_precise_t){cx + epd_ui_px(6), cy - epd_ui_px(4)};
-        lv_draw_line(layer, &l);
-        l.p1 = (lv_point_precise_t){cx - epd_ui_px(1), cy + epd_ui_px(2)};
-        l.p2 = (lv_point_precise_t){cx + epd_ui_px(5), cy + epd_ui_px(2)};
-        lv_draw_line(layer, &l);
-    }
-    else if (k == FTYPE_IMAGE)
-    {
-        lv_area_t box = {cx - epd_ui_px(12), cy - epd_ui_px(10), cx + epd_ui_px(12), cy + epd_ui_px(10)};
-        lv_draw_rect(layer, &r, &box);
-        l.p1 = (lv_point_precise_t){cx - epd_ui_px(9), cy + epd_ui_px(7)};
-        l.p2 = (lv_point_precise_t){cx - epd_ui_px(2), cy - epd_ui_px(1)};
-        lv_draw_line(layer, &l);
-        l.p1 = l.p2; l.p2 = (lv_point_precise_t){cx + epd_ui_px(3), cy + epd_ui_px(4)}; lv_draw_line(layer, &l);
-        l.p1 = l.p2; l.p2 = (lv_point_precise_t){cx + epd_ui_px(8), cy - epd_ui_px(2)}; lv_draw_line(layer, &l);
-    }
-    else if (k == FTYPE_AUDIO)
-    {
-        lv_draw_arc_dsc_t arc;
-        lv_draw_arc_dsc_init(&arc);
-        arc.color = BLOOM_COLOR_INK; arc.width = 2; arc.radius = (uint16_t)epd_ui_px(4);
-        arc.start_angle = 0; arc.end_angle = 360;
-        arc.center.x = cx - epd_ui_px(6); arc.center.y = cy + epd_ui_px(7); lv_draw_arc(layer, &arc);
-        arc.center.x = cx + epd_ui_px(6); arc.center.y = cy + epd_ui_px(5); lv_draw_arc(layer, &arc);
-        l.p1 = (lv_point_precise_t){cx - epd_ui_px(2), cy + epd_ui_px(7)};
-        l.p2 = (lv_point_precise_t){cx - epd_ui_px(2), cy - epd_ui_px(8)}; lv_draw_line(layer, &l);
-        l.p1 = (lv_point_precise_t){cx + epd_ui_px(10), cy + epd_ui_px(5)};
-        l.p2 = (lv_point_precise_t){cx + epd_ui_px(10), cy - epd_ui_px(10)}; lv_draw_line(layer, &l);
-        l.p1 = (lv_point_precise_t){cx - epd_ui_px(2), cy - epd_ui_px(8)};
-        l.p2 = (lv_point_precise_t){cx + epd_ui_px(10), cy - epd_ui_px(10)}; lv_draw_line(layer, &l);
-    }
-    else if (k == FTYPE_SAP)
-    {
-        /* Crisp app package box + center cross */
-        lv_area_t box = {cx - epd_ui_px(11), cy - epd_ui_px(11), cx + epd_ui_px(11), cy + epd_ui_px(11)};
-        r.radius = epd_ui_px(6);
-        lv_draw_rect(layer, &r, &box);
-        l.p1 = (lv_point_precise_t){cx - epd_ui_px(5), cy}; l.p2 = (lv_point_precise_t){cx + epd_ui_px(5), cy}; lv_draw_line(layer, &l);
-        l.p1 = (lv_point_precise_t){cx, cy - epd_ui_px(5)}; l.p2 = (lv_point_precise_t){cx, cy + epd_ui_px(5)}; lv_draw_line(layer, &l);
-    }
-    else
-    {
-        /* Generic document page */
-        lv_area_t box = {cx - epd_ui_px(9), cy - epd_ui_px(12), cx + epd_ui_px(9), cy + epd_ui_px(12)};
-        lv_draw_rect(layer, &r, &box);
-        l.p1 = (lv_point_precise_t){cx - epd_ui_px(5), cy - epd_ui_px(3)}; l.p2 = (lv_point_precise_t){cx + epd_ui_px(5), cy - epd_ui_px(3)}; lv_draw_line(layer, &l);
-        l.p1 = (lv_point_precise_t){cx - epd_ui_px(5), cy + epd_ui_px(3)}; l.p2 = (lv_point_precise_t){cx + epd_ui_px(3), cy + epd_ui_px(3)}; lv_draw_line(layer, &l);
-    }
+    if (!badge) return;
+    lv_obj_t *img = lv_obj_get_child(badge, 0);
+    if (!img) return;
+    const lv_image_dsc_t *src = files_kind_icon(k);
+    if (lv_image_get_src(img) != src) lv_image_set_src(img, src);
 }
 
 static bool picker_image(const char *name)
@@ -569,7 +450,7 @@ static void files_render_directory(files_view_t *view)
         if (entry->directory) strcpy(size, epd_get_str(platform_folder));
         else storage_format_size(entry->size, size, sizeof(size));
         text_update(view->labels[i], entry->name); text_update(view->details[i], size);
-        if (view->icons[i]) lv_obj_invalidate(view->icons[i]);
+        files_row_icon_update(view->icons[i], view->kinds[i]);
     }
 }
 
@@ -666,6 +547,13 @@ static void files_layout(files_view_t *view)
         {
             lv_obj_set_pos(view->icons[i], epd_ui_px(16), (row_height - icon_s) / 2);
             lv_obj_set_size(view->icons[i], icon_s, icon_s);
+            lv_obj_t *fimg = lv_obj_get_child(view->icons[i], 0);
+            if (fimg)
+            {
+                int32_t isz = epd_ui_px(32);
+                lv_obj_set_size(fimg, isz, isz);
+                lv_obj_center(fimg);
+            }
         }
         lv_obj_set_style_text_font(view->labels[i], files_body_font(), 0);
         lv_obj_set_pos(view->labels[i], text_x, padding);
@@ -769,7 +657,7 @@ static void files_render(void)
             {
                 text_update(view->labels[i], view->handlers[i].name);
                 text_update(view->details[i], view->handlers[i].id);
-                if (view->icons[i]) lv_obj_invalidate(view->icons[i]);
+                files_row_icon_update(view->icons[i], FTYPE_SAP);
             }
         }
     }
@@ -1375,7 +1263,11 @@ void files_create(lv_obj_t *screen)
         lv_obj_set_style_bg_opa(emblem, LV_OPA_COVER, 0);
         lv_obj_set_style_border_color(emblem, BLOOM_COLOR_BORDER_CRISP, 0);
         lv_obj_set_style_border_width(emblem, 1, 0);
-        lv_obj_add_event_cb(emblem, draw_volume_emblem, LV_EVENT_DRAW_MAIN_END, (void *)(uintptr_t)i);
+        lv_obj_t *vimg = icon_create(emblem, i == STORAGE_FLASH ? &ui_icon_file_flash : &ui_icon_file_sd, 0, 0);
+        lv_obj_remove_flag(vimg, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(vimg, epd_ui_px(32), epd_ui_px(32));
+        lv_image_set_inner_align(vimg, LV_IMAGE_ALIGN_CONTAIN);
+        lv_obj_center(vimg);
 
         view->vol_titles[i] = label_create(card, "", 0, 0, 1, ui_font_title());
         lv_obj_set_style_text_color(view->vol_titles[i], BLOOM_COLOR_INK, 0);
@@ -1450,7 +1342,11 @@ void files_create(lv_obj_t *screen)
         lv_obj_set_style_bg_opa(view->icons[i], LV_OPA_COVER, 0);
         lv_obj_set_style_border_color(view->icons[i], BLOOM_COLOR_BORDER_CRISP, 0);
         lv_obj_set_style_border_width(view->icons[i], 1, 0);
-        lv_obj_add_event_cb(view->icons[i], draw_file_kind_icon, LV_EVENT_DRAW_MAIN_END, (void *)(uintptr_t)i);
+        lv_obj_t *fimg = icon_create(view->icons[i], &ui_icon_file_doc, 0, 0);
+        lv_obj_remove_flag(fimg, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(fimg, epd_ui_px(32), epd_ui_px(32));
+        lv_image_set_inner_align(fimg, LV_IMAGE_ALIGN_CONTAIN);
+        lv_obj_center(fimg);
 
         view->labels[i] = label_create(view->rows[i], "", 20, 10, CONTENT_WIDTH - 40, files_body_font());
         lv_label_set_long_mode(view->labels[i], LV_LABEL_LONG_DOT);

@@ -9,7 +9,9 @@
 #ifdef EPD_USE_LVGL
 #include "epd_app_profile.h"
 #endif
-#define EPD_UI_VERSION "0.5.4"
+#ifndef EPD_FW_VERSION
+#define EPD_FW_VERSION "0.0.0"
+#endif
 #define INFO_STRINGIFY_(value) #value
 #define INFO_STRINGIFY(value) INFO_STRINGIFY_(value)
 #ifdef RT_USING_WIFI
@@ -57,6 +59,17 @@ const char *system_info_build_id(void)
 #endif
 }
 
+static void format_fw_version(char *buf, size_t size)
+{
+#if defined(EPD_FW_IS_RELEASE_TAG) && EPD_FW_IS_RELEASE_TAG
+    snprintf(buf, size, "%s", EPD_FW_VERSION);
+#elif defined(EPD_APP_BUILD_ID)
+    snprintf(buf, size, "%s-dev.%.6s", EPD_FW_VERSION, EPD_APP_BUILD_ID);
+#else
+    snprintf(buf, size, "%s", EPD_FW_VERSION);
+#endif
+}
+
 void system_info_emit_boot_banner(void)
 {
 #ifdef EPD_TEST_DEBUG
@@ -68,11 +81,14 @@ void system_info_emit_boot_banner(void)
 #else
     const char *variant = "release";
 #endif
+    char ver[64];
+    format_fw_version(ver, sizeof(ver));
     const char *build_id = system_info_build_id();
-    rt_kprintf("epd_boot: target=%s variant=%s abi=2 build_id=%s boot_session=%08lx\n",
+    rt_kprintf("epd_boot: target=%s variant=%s abi=2 build_id=%s boot_session=%08lx ver=%s\n",
                system_info_target(), variant,
                build_id[0] ? build_id : "unknown",
-               (unsigned long)system_info_boot_session());
+               (unsigned long)system_info_boot_session(),
+               ver);
 }
 
 static uint64_t uptime_minutes(void)
@@ -93,11 +109,7 @@ void system_info_process(void)
 
 static void read_identity(system_info_t *out)
 {
-#ifdef EPD_APP_BUILD_ID
-    snprintf(out->ui_version, sizeof(out->ui_version), EPD_UI_VERSION "-%.6s", EPD_APP_BUILD_ID);
-#else
-    strcpy(out->ui_version, EPD_UI_VERSION);
-#endif
+    format_fw_version(out->ui_version, sizeof(out->ui_version));
     strcpy(out->product, "EPD DevKit");
     strcpy(out->model, "sf32lb57-epd-gyd7n6");
 #ifdef SIFLI_VERSION

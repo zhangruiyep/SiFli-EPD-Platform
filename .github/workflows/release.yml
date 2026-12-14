@@ -1,0 +1,290 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version or tag override (leave empty to use VERSION)'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Create or update the GitHub Release (keep false for dry-run)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-regression:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run Windows host regressions
+        run: python tests/run.py full --platform windows --jobs 2 --fail-on-skip --output outputs/host-tests/ci-windows
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-host-regression-windows
+          path: outputs/host-tests/ci-windows
+
+  linux-memory-asan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install 32-bit multilib toolchain, CMake, and Make
+        run: sudo apt-get update && sudo apt-get install -y gcc-multilib cmake make
+      - name: Run Linux ASan/UBSan regressions
+        run: python3 tests/run.py full --platform linux-asan --jobs 2 --fail-on-skip --output outputs/host-tests/ci-linux
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-host-regression-linux
+          path: outputs/host-tests/ci-linux
+
+  build-and-release:
+    needs: [windows-regression, linux-memory-asan]
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $override = ''
+          $shouldPublish = $false
+          if ('${{ github.event_name }}' -eq 'push') {
+            $override = '${{ github.ref_name }}'
+            $shouldPublish = $true
+          } else {
+            $override = '${{ inputs.version }}'.Trim()
+            $shouldPublish = ('${{ inputs.publish_release }}' -eq 'true')
+          }
+
+          $json = if ($override) {
+            python tools/version_info.py --override $override
+          } else {
+            python tools/version_info.py
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $info = $json | ConvertFrom-Json
+          $board = 'sf32lb57-epd-gyd7n6_hcpu'
+          $boardSlug = 'sf32lb57-epd-gyd7n6'
+
+          "version=$($info.version)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$($info.tag)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version_code=$($info.version_code)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$($info.is_prerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "board=$board" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "board_slug=$boardSlug" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "should_publish=$($shouldPublish.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          Write-Host "Resolved release: version=$($info.version) tag=$($info.tag) code=$($info.version_code) prerelease=$($info.is_prerelease) publish=$shouldPublish"
+
+      - name: Cache SiFli-SDK toolchain and environments
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.sifli
+            ~/AppData/Roaming/uv/python
+          key: sifli-sdk-win-v2-${{ hashFiles('SiFli-SDK/tools/locks/**', 'SiFli-SDK/tools/tools.json', 'project/.sf-pkg/conan.lock', 'tools/requirements-font.txt') }}
+          restore-keys: |
+            sifli-sdk-win-v2-
+
+      - name: Install SiFli-SDK environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:SIFLI_SDK_PATH = (Resolve-Path 'SiFli-SDK').Path
+          $ready = $false
+          & uv run --with rich --with tomli_w --python 3.13 --no-project "SiFli-SDK/tools/sdk_env.py" check
+          if ($LASTEXITCODE -eq 0) {
+            . .\SiFli-SDK\export.ps1
+            if ($LASTEXITCODE -eq 0) {
+              & python --version
+              if ($LASTEXITCODE -eq 0) { $ready = $true }
+            }
+          }
+          if (-not $ready) {
+            Write-Host "SDK environment not ready; running SiFli-SDK/install.ps1..."
+            & .\SiFli-SDK\install.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build firmware, bundle release assets, and verify preinstalled apps
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Checked {
+            param([scriptblock]$Command)
+            & $Command
+            if ($LASTEXITCODE -ne 0) {
+              throw "Command failed with exit code $LASTEXITCODE"
+            }
+          }
+
+          . .\SiFli-SDK\export.ps1
+
+          $board = '${{ steps.meta.outputs.board }}'
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $version = '${{ steps.meta.outputs.version }}'
+          $apps = 'books,weather,ai_demo,calendr,gallery,music,notes,store'
+          $fwDir = "project/build_$board"
+
+          Invoke-Checked { python .\tools\prepare_build.py }
+
+          Invoke-Checked {
+            python -m SCons -C project `
+              "--board=$board" `
+              --board_search_path=../boards `
+              "APPS=$apps" `
+              "PREINSTALL=$apps" `
+              STORAGE_IMAGE=1 `
+              "EPD_FW_VERSION=$tag" `
+              -j4
+          }
+
+          $profileHdr = Get-Content -Raw "$fwDir/epd_app_profile.h"
+          if ($profileHdr -notmatch ('#define EPD_FW_VERSION "' + [regex]::Escape($version) + '"')) {
+            throw "Unexpected EPD_FW_VERSION in epd_app_profile.h:`n$profileHdr"
+          }
+          if ($profileHdr -notmatch '#define EPD_FW_IS_RELEASE_TAG 1') {
+            throw "Expected EPD_FW_IS_RELEASE_TAG 1 in epd_app_profile.h:`n$profileHdr"
+          }
+
+          Invoke-Checked {
+            python .\tools\build_release.py `
+              --firmware $fwDir `
+              --output outputs/release `
+              --symbols-dir outputs/symbols `
+              --version $tag
+          }
+
+          Invoke-Checked {
+            python .\tools\check_app_imports.py export `
+              --firmware "$fwDir/main.elf" `
+              --profile "$fwDir/app-profile.json" `
+              --output outputs/exports.json
+          }
+
+          $saps = Get-ChildItem "$fwDir/app-packages" -Filter '*.sap' | Sort-Object Name
+          if ($saps.Count -ne 8) {
+            throw "Expected 8 preinstalled .sap packages, found $($saps.Count)"
+          }
+          foreach ($sap in $saps) {
+            Write-Host "Verifying $($sap.Name)..."
+            Invoke-Checked {
+              python .\tools\check_community_sap.py $sap.FullName --exports outputs/exports.json --target $board
+            }
+          }
+
+          $notesArgs = @(
+            'tools/render_release_notes.py',
+            '--manifest', 'outputs/release/release-manifest.json',
+            '--sha256sums', 'outputs/release/SHA256SUMS.txt',
+            '--output', 'outputs/release-notes.md'
+          )
+          $customNotes = "docs/releases/$tag.md"
+          if (Test-Path $customNotes) {
+            $notesArgs += @('--notes-file', $customNotes)
+          }
+          Invoke-Checked { python @notesArgs }
+
+      - name: Upload private debug symbols archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: epd-debug-symbols-${{ steps.meta.outputs.board_slug }}-${{ steps.meta.outputs.tag }}
+          path: outputs/symbols
+          retention-days: 90
+
+      - name: Upload public release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: epd-release-${{ steps.meta.outputs.board_slug }}-${{ steps.meta.outputs.tag }}
+          path: outputs/release
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_publish == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $slug = '${{ steps.meta.outputs.board_slug }}'
+          $isPre = ('${{ steps.meta.outputs.is_prerelease }}' -eq 'true')
+
+          $assets = @(
+            "outputs/release/epd-firmware-$slug-$tag.zip",
+            "outputs/release/epd-app-sdk-$slug-$tag.zip",
+            "outputs/release/release-manifest.json",
+            "outputs/release/SHA256SUMS.txt"
+          )
+          foreach ($a in $assets) {
+            if (-not (Test-Path $a)) {
+              throw "Missing release asset: $a"
+            }
+          }
+
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+
+          if ($exists) {
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $editArgs = @('release', 'edit', $tag, '--title', $tag, '--notes-file', 'outputs/release-notes.md')
+            if ($isPre) { $editArgs += '--prerelease' }
+            gh @editArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $createArgs = @('release', 'create', $tag) + $assets + @(
+              '--title', $tag,
+              '--notes-file', 'outputs/release-notes.md',
+              '--target', '${{ github.sha }}'
+            )
+            if ($isPre) { $createArgs += '--prerelease' }
+            gh @createArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

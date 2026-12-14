@@ -58,17 +58,33 @@ static const lv_image_dsc_t ui_icon_quick = {
     .data_size = sizeof(pixel), .data = pixel
 };
 #define ui_icon_notice_close ui_icon_quick
-#define ui_icon_pause ui_icon_quick
-#define ui_icon_play ui_icon_quick
-#define ui_icon_light ui_icon_quick
-#define ui_icon_volume ui_icon_quick
-#define ui_icon_wifi_entry ui_icon_quick
-#define ui_icon_bt_entry ui_icon_quick
-#define ui_icon_lock ui_icon_quick
-#define ui_icon_center_settings ui_icon_quick
-#define ui_icon_music ui_icon_quick
-#define ui_icon_previous ui_icon_quick
-#define ui_icon_next ui_icon_quick
+#define ui_icon_cc_lock ui_icon_quick
+#define ui_icon_cc_settings ui_icon_quick
+#define ui_icon_cc_wifi ui_icon_quick
+#define ui_icon_cc_wifi_white ui_icon_quick
+#define ui_icon_cc_bt ui_icon_quick
+#define ui_icon_cc_bt_white ui_icon_quick
+#define ui_icon_cc_music ui_icon_quick
+#define ui_icon_cc_prev ui_icon_quick
+#define ui_icon_cc_play ui_icon_quick
+#define ui_icon_cc_pause ui_icon_quick
+#define ui_icon_cc_next ui_icon_quick
+#define ui_icon_cc_sun ui_icon_quick
+#define ui_icon_cc_sun_white ui_icon_quick
+#define ui_icon_cc_vol ui_icon_quick
+#define ui_icon_cc_vol_white ui_icon_quick
+#define ui_icon_cc_vol_mute ui_icon_quick
+#define ui_icon_cc_tone_cool ui_icon_quick
+#define ui_icon_cc_tone_cool_white ui_icon_quick
+#define ui_icon_cc_tone_mixed ui_icon_quick
+#define ui_icon_cc_tone_mixed_white ui_icon_quick
+#define ui_icon_cc_tone_warm ui_icon_quick
+#define ui_icon_cc_tone_warm_white ui_icon_quick
+#define ui_icon_cc_refresh ui_icon_quick
+#define ui_icon_cc_portal ui_icon_quick
+#define ui_icon_cc_portal_white ui_icon_quick
+#define ui_icon_cc_touch_guard ui_icon_quick
+#define ui_icon_cc_touch_guard_white ui_icon_quick
 #define rt_malloc malloc
 #define rt_free free
 static int epd_ui_px(int n) { return (n * (int)scale + 50) / 100; }

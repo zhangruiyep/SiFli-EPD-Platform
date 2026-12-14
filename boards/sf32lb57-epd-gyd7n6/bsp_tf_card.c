@@ -51,6 +51,7 @@ void bsp_tf_card_connect_bus(void)
         unsigned pad = PAD_PA00 + tf_bus[i].pin;
         HAL_PIN_SetMode(pad, 1, PIN_DIGITAL_IO_NORMAL);
         HAL_PIN_Set(pad, tf_bus[i].function, tf_bus[i].pull, 1);
+        HAL_PIN_SetDS(pad, PIN_DS_8MA);
     }
 }
 

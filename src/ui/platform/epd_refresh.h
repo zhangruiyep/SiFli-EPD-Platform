@@ -36,6 +36,14 @@ void epd_refresh_clear_fast_polish(void);
  * schedules a silent flashless 16-gray crisp settle after brief idle. */
 void epd_refresh_request_unlock_fast(void);
 
+/* Scope interactive menu/sheet sessions on the active screen to zero-DC
+ * DU_FAST updates (bypassing the periodic AUTO full-refresh counter) with
+ * warm HV-rail keepalive and deferred idle sleep. Ending the last holder
+ * restores normal 16-gray GL16_FAST (and naturally settles/polishes any
+ * remaining DU pixels on the next grayscale frame). UI thread only. */
+void epd_refresh_set_fast_ui(bool enabled);
+bool epd_refresh_fast_ui_active(void);
+
 /* Keyboard and editor rectangles use monochrome DU without advancing the
  * ordinary full-refresh cycle. Unregister before deleting either owner. */
 void epd_refresh_input_objects(lv_obj_t *keyboard, lv_obj_t *editor, bool enabled);

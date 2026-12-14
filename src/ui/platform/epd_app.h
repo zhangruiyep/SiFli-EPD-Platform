@@ -139,6 +139,12 @@ bool epd_app_reader_landscape(lv_obj_t *screen, bool enabled);
 bool epd_app_animation_begin(lv_obj_t *screen);
 void epd_app_animation_end(lv_obj_t *screen);
 bool epd_app_animation_ready(void);
+/* UI thread. Scope interactive high-contrast menus/sheets on the active screen
+ * to zero-DC DU_FAST refreshes with warm rail keepalive (without advancing the
+ * periodic full-refresh cadence). Automatically released on screen switch,
+ * deletion, lock, or maintenance. */
+bool epd_app_fast_ui_begin(lv_obj_t *screen);
+void epd_app_fast_ui_end(lv_obj_t *screen);
 /* UI thread. Show a brief non-blocking floating pill toast near the bottom of
  * the display on the top layer. Replaces any active toast; duration_ms == 0
  * defaults to 2000 ms. */

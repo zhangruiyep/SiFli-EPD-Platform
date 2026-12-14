@@ -199,6 +199,8 @@ def verify_sap(sap_path, exports_path=None, expected_target=None):
 
 
 def main():
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('sap', type=Path, help='Path to .sap archive')
     parser.add_argument('--exports', type=Path, help='Optional firmware exports.json or main.elf')
@@ -206,10 +208,10 @@ def main():
     args = parser.parse_args()
     try:
         report = verify_sap(args.sap, exports_path=args.exports, expected_target=args.target)
-        print(json.dumps(report, ensure_ascii=False, indent=2))
     except (OSError, ValueError) as error:
         print(json.dumps({'status': 'error', 'error': str(error)}, ensure_ascii=False, indent=2))
         raise SystemExit(1)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':

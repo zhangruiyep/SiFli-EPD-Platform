@@ -21,7 +21,7 @@
 #define PAGE_CONTENT_Y 174
 #define ICON_BUTTON_SIZE 56
 #define BACK_BUTTON_Y 72
-#define FOCUS_CAPACITY 64
+#define FOCUS_CAPACITY 192
 
 #define NAV_BACK (-2)
 #define NAV_IDLE (-1)

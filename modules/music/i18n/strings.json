@@ -279,6 +279,22 @@
     "music_volume_title": {
       "zh_cn": "媒体音量",
       "en_us": "Media volume"
+    },
+    "music_lyrics": {
+      "zh_cn": "歌词",
+      "en_us": "Lyrics"
+    },
+    "music_lyrics_badge": {
+      "zh_cn": "词",
+      "en_us": "LRC"
+    },
+    "music_no_lyrics": {
+      "zh_cn": "未找到同名歌词 (.lrc)",
+      "en_us": "No matching .lrc lyrics"
+    },
+    "music_lyrics_tap": {
+      "zh_cn": "轻点查看歌词",
+      "en_us": "Tap for lyrics"
     }
   }
 }

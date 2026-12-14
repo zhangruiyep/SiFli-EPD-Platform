@@ -586,6 +586,7 @@ static void history_notice(void)
 static bool books_flush(void)
 {
     if (!initialized) return true;
+    books_prefs_flush();
     bool queued = !reader_session || !ui_reader_view()->ready || ui_reader_save();
     bool saved = ui_bookshelf_flush();
     history_notice();

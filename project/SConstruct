@@ -93,6 +93,65 @@ env.Append(CPPDEFINES=[
     'RT_USING_THREAD_MEM_CONTEXT=1',
     'RT_USING_MODULE_OBJECT_CONTEXT=1',
 ])
+
+# Cloud Ops & OTA build-time configuration (open-source defaults: OFF / empty).
+# Official releases may supply an untracked release.env file or SCons ARGUMENTS / os.environ.
+_cloud_cfg = {}
+_release_env_path = ARGUMENTS.get('RELEASE_ENV', os.path.join(os.getcwd(), 'release.env'))
+if os.path.isfile(_release_env_path):
+    with open(_release_env_path, 'r', encoding='utf-8') as _f:
+        for _line in _f:
+            _line = _line.strip()
+            if not _line or _line.startswith('#') or '=' not in _line:
+                continue
+            _k, _v = _line.split('=', 1)
+            _cloud_cfg[_k.strip()] = _v.strip().strip('"').strip("'")
+
+def _resolve_cloud_opt(name, default_val=''):
+    if name in ARGUMENTS:
+        return str(ARGUMENTS.get(name)).strip()
+    if name in _cloud_cfg:
+        return _cloud_cfg[name]
+    if name in os.environ:
+        return str(os.environ[name]).strip()
+    return default_val
+
+import version_info as _epd_version_info
+_fw_ver_override = _resolve_cloud_opt('EPD_FW_VERSION', '')
+_fw_ver = _epd_version_info.resolve_version('..', override=_fw_ver_override or None)
+
+_cloud_enabled_str = _resolve_cloud_opt('EPD_CLOUD_ENABLED', '')
+_cloud_enabled = (_cloud_enabled_str in ('1', 'y', 'Y', 'true', 'TRUE')) or bool(GetDepend('EPD_CLOUD_ENABLED'))
+_cloud_base_url = _resolve_cloud_opt('EPD_CLOUD_BASE_URL', str(getattr(rtconfig, 'EPD_CLOUD_BASE_URL', '')).strip('"'))
+_build_flavor = _resolve_cloud_opt('EPD_BUILD_FLAVOR', str(getattr(rtconfig, 'EPD_BUILD_FLAVOR', 'community')).strip('"')) or 'community'
+_build_attest = _resolve_cloud_opt('EPD_BUILD_ATTEST_TOKEN', str(getattr(rtconfig, 'EPD_BUILD_ATTEST_TOKEN', '')).strip('"'))
+_ota_pubkey_hex = _resolve_cloud_opt('EPD_OTA_PUBKEY_HEX', str(getattr(rtconfig, 'EPD_OTA_PUBKEY_HEX', '')).strip('"'))
+_fw_version_code = _resolve_cloud_opt('EPD_FW_VERSION_CODE', str(_fw_ver['version_code']))
+
+def _c_escape(s):
+    return s.replace('\\', '\\\\').replace('"', '\\"')
+
+_cloud_hdr_dir = os.path.abspath(rtconfig.OUTPUT_DIR)
+os.makedirs(_cloud_hdr_dir, exist_ok=True)
+_cloud_hdr_path = os.path.join(_cloud_hdr_dir, 'epd_cloud_build_config.h')
+_cloud_hdr_body = (
+    '#ifndef EPD_CLOUD_BUILD_CONFIG_H\n'
+    '#define EPD_CLOUD_BUILD_CONFIG_H\n'
+    '#define EPD_CLOUD_DEFAULT_ENABLED ' + ('1' if _cloud_enabled else '0') + '\n'
+    '#define EPD_CLOUD_DEFAULT_BASE_URL "' + _c_escape(_cloud_base_url) + '"\n'
+    '#define EPD_BUILD_FLAVOR_STR "' + _c_escape(_build_flavor) + '"\n'
+    '#define EPD_BUILD_ATTEST_STR "' + _c_escape(_build_attest) + '"\n'
+    '#define EPD_OTA_PUBKEY_HEX_STR "' + _c_escape(_ota_pubkey_hex) + '"\n'
+    '#define EPD_FW_VERSION_CODE_VAL ' + (str(int(_fw_version_code)) if _fw_version_code.isdigit() else str(_fw_ver['version_code'])) + '\n'
+    '#endif\n'
+)
+_cloud_hdr_old = None
+if os.path.isfile(_cloud_hdr_path):
+    with open(_cloud_hdr_path, 'r', encoding='utf-8') as _hf:
+        _cloud_hdr_old = _hf.read()
+if _cloud_hdr_old != _cloud_hdr_body:
+    with open(_cloud_hdr_path, 'w', encoding='utf-8') as _hf:
+        _hf.write(_cloud_hdr_body)
    
 # Prepare building environment
 objs = PrepareBuilding(env)
@@ -176,6 +235,7 @@ if GetDepend('RT_USING_LWIP'):
     if len(lwip_groups) != 1:
         raise ValueError('Expected exactly one SDK lwIP group')
     lwip_groups[0]['LOCAL_CPPDEFINES'] = lwip_groups[0].get('LOCAL_CPPDEFINES', []) + ['MEMP_MEM_INIT=1']
+    lwip_groups[0]['LOCAL_CCFLAGS'] = lwip_groups[0].get('LOCAL_CCFLAGS', '') + ' -O2'
 
 # The imported D40-N RTOS port uses libc allocation and random functions.
 if GetDepend('AIC_WLAN_AIC8800D40N'):
@@ -185,7 +245,7 @@ if GetDepend('AIC_WLAN_AIC8800D40N'):
     for group in building.Projects:
         if group['name'] == 'aic8800_rtos':
             wlan_allocator = os.path.abspath('../src/platform/epd_wlan_alloc.h').replace('\\', '/')
-            group['LOCAL_CCFLAGS'] = group.get('LOCAL_CCFLAGS', '') + ' -include "' + wlan_allocator + '"'
+            group['LOCAL_CCFLAGS'] = group.get('LOCAL_CCFLAGS', '') + ' -O2 -include "' + wlan_allocator + '"'
             # Driver-private usb_def.h must not shadow CherryUSB's header.
             driver_root = os.path.normcase(os.path.abspath(group['path'])) + os.sep
             private_paths = [path for path in group.get('CPPPATH', [])
@@ -290,7 +350,8 @@ objs += compute_registry.scons_objects(env, 'hcpu_firmware',
                                       os.path.join(env['build_dir'], 'compute-components'))
 from app_profile import scons_generate as generate_app_profile
 profile_nodes = generate_app_profile(env, '..', env['BUILD_DIR_FULL_PATH'], rtconfig,
-                                     compute_targets[3])
+                                     compute_targets[3],
+                                     version_override=_fw_ver_override or None)
 
 # Build application.
 DoBuilding(TARGET, objs)
@@ -344,8 +405,14 @@ if GetDepend('EPD_COMPUTE_ACPU'):
                  shared_option={'PARTITION_TABLE': env['PARTITION_TABLE']})
 
 # Register the RAM-loaded TF DFU before the SDK generates the flash table.
+# Export EPD_OTA_PUBKEY_HEX to process env so child SCons invocation picks it up
+# (empty on open-source builds so dfu_ota_key.h cleanly omits any embedded key).
+os.environ['EPD_OTA_PUBKEY_HEX'] = _ota_pubkey_hex or ''
+_dfu_shared = {'PARTITION_TABLE': env['PARTITION_TABLE']}
+if _ota_pubkey_hex:
+    _dfu_shared['EPD_OTA_PUBKEY_HEX'] = _ota_pubkey_hex
 AddChildProj('dfu', os.path.abspath('dfu'), False, core='HCPU',
-             shared_option={'PARTITION_TABLE': env['PARTITION_TABLE']})
+             shared_option=_dfu_shared)
 
 # Add flash table
 AddFTAB(SIFLI_SDK,rtconfig.CHIP)

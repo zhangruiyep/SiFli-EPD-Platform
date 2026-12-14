@@ -36,9 +36,9 @@
 #define RECENT_COUNT 5
 #define NOTICE_COUNT 3
 enum {
-    STATUS_CLOCK_HEIGHT = 29, STATUS_ICON_HEIGHT = 32, STATUS_NOTICE_SIZE = 30, STATUS_ICON_GAP = 8,
-    STATUS_HEADSET_TEXT_HEIGHT = 28,
-    STATUS_BATTERY_WIDTH = 72, STATUS_BATTERY_HEIGHT = 40
+    STATUS_CLOCK_HEIGHT = 24, STATUS_ICON_HEIGHT = 28, STATUS_NOTICE_SIZE = 26, STATUS_ICON_GAP = 8,
+    STATUS_HEADSET_TEXT_HEIGHT = 23,
+    STATUS_BATTERY_WIDTH = 62, STATUS_BATTERY_HEIGHT = 28
 };
 
 typedef struct shell_page {
@@ -53,7 +53,8 @@ enum { ACTION_NONE, ACTION_HIDE_NAV, ACTION_BACK, ACTION_HOME, ACTION_RECENT,
        ACTION_CLOSE_NAV_ERROR };
 static struct {
     shell_page_t *pages;
-    lv_obj_t *screen, *header, *clock, *clock_prefix, *battery, *percent, *flash, *wifi, *bluetooth;
+    lv_obj_t *screen, *header, *clock, *clock_prefix, *battery, *wifi, *bluetooth;
+    ui_shell_battery_t battery_state;
     lv_obj_t *headset, *headset_percent, *wifi_signal;
     ui_wifi_signal_t wifi_level;
     lv_obj_t *notice[NOTICE_COUNT], *top_edge, *bottom_edge, *nav, *recent, *power, *nav_error;
@@ -83,6 +84,7 @@ static struct {
     lv_point_t origin;
     lv_point_t center_origin;
     lv_indev_t *center_indev;
+    bool center_swipe_blocked;
     lv_point_t power_origin;
     lv_indev_t *power_indev;
     bool initialized, nav_visible, transient_status, edge_consumed;
@@ -689,7 +691,7 @@ static void header_render(void)
     }
     text_update(shell.clock_prefix, prefix);
     object_visible(shell.clock_prefix, prefix[0] != '\0');
-    int32_t clock_x = epd_ui_px(5) + 5;
+    int32_t clock_x = epd_ui_px(16);
     if (prefix[0])
     {
         lv_point_t size;
@@ -708,13 +710,10 @@ static void header_render(void)
     lv_obj_set_width(shell.clock, clock_size.x);
     lv_obj_update_layout(shell.clock);
     clock_align();
-    ui_shell_battery_text(shell.percent, status.battery_percent);
-    int battery_right = WIDTH - epd_ui_px(11);
-    if (status.charging)
-        battery_right = status_image_layout(shell.flash, &ui_icon_status_flash, battery_right) - epd_ui_px(5);
+    ui_shell_battery_update(shell.battery, &shell.battery_state, status.battery_percent, status.charging);
+    int battery_right = WIDTH - epd_ui_px(16);
     int battery_x = battery_right - epd_ui_px(STATUS_BATTERY_WIDTH);
     lv_obj_set_x(shell.battery, battery_x);
-    object_visible(shell.flash, status.charging);
     int right = battery_x - epd_ui_px(10);
     const lv_image_dsc_t *bt_icon = status.bluetooth == UI_RADIO_CONNECTED ?
         &ui_icon_bt_on : &ui_icon_bt_disconnected;
@@ -929,6 +928,7 @@ static void center_swipe_close(lv_indev_t *indev, bool released)
     shell.gesture = UI_SHELL_CLOSE_CENTER;
     shell.edge_consumed = true;
     shell.center_indev = NULL;
+    shell.center_swipe_blocked = false;
     /* Input-device release callbacks run before the target's release/click
      * handlers, including brightness and volume tracks. */
     if (released) lv_indev_reset(indev, NULL);
@@ -942,14 +942,29 @@ static void pointer_center_gesture(lv_event_t *event)
     if (!center_swipe_allowed())
     {
         shell.center_indev = NULL;
+        shell.center_swipe_blocked = false;
         return;
     }
     lv_point_t point;
     lv_indev_get_point(indev, &point);
     if (code == LV_EVENT_PRESSED)
     {
-        shell.center_origin = point;
-        shell.center_indev = indev;
+        if (ui_control_center_hit_slider(point.x, point.y))
+        {
+            shell.center_swipe_blocked = true;
+            shell.center_indev = NULL;
+        }
+        else
+        {
+            shell.center_swipe_blocked = false;
+            shell.center_origin = point;
+            shell.center_indev = indev;
+        }
+        return;
+    }
+    if (shell.center_swipe_blocked)
+    {
+        if (code == LV_EVENT_RELEASED) shell.center_swipe_blocked = false;
         return;
     }
     bool close = code == LV_EVENT_GESTURE && lv_indev_get_gesture_dir(indev) == LV_DIR_TOP;
@@ -966,6 +981,7 @@ static void center_pointer_process(void)
     if (!center_swipe_allowed())
     {
         shell.center_indev = NULL;
+        shell.center_swipe_blocked = false;
         return;
     }
     /* Disabled controls do not emit press/release events. Include the final
@@ -976,9 +992,19 @@ static void center_pointer_process(void)
         bool released = lv_indev_get_state(indev) == LV_INDEV_STATE_RELEASED;
         lv_point_t point;
         lv_indev_get_point(indev, &point);
+        if (shell.center_swipe_blocked)
+        {
+            if (released) shell.center_swipe_blocked = false;
+            return;
+        }
         if (shell.center_indev != indev)
         {
             if (released) continue;
+            if (ui_control_center_hit_slider(point.x, point.y))
+            {
+                shell.center_swipe_blocked = true;
+                return;
+            }
             shell.center_origin = point;
             shell.center_indev = indev;
         }
@@ -987,6 +1013,7 @@ static void center_pointer_process(void)
         return;
     }
     shell.center_indev = NULL;
+    shell.center_swipe_blocked = false;
 }
 
 static bool sound_click_target(lv_obj_t *object)
@@ -1052,19 +1079,14 @@ void ui_shell_init(void)
     shell_font_select(false);
     shell_font_select(true);
     shell.header = flat(lv_layer_top(), 0, 0, WIDTH, 64);
-    shell.clock = label_create(shell.header, "--:--", 5, 6, 100,
+    shell.clock = label_create(shell.header, "--:--", 16, 6, 100,
                                shell.clock_font ? shell.clock_font : ui_font_body());
-    shell.clock_prefix = label_create(shell.header, "", 5, 0, 100,
+    shell.clock_prefix = label_create(shell.header, "", 16, 0, 100,
                             shell.clock_prefix_font ? shell.clock_prefix_font :
                             shell.clock_font ? shell.clock_font : ui_font_body());
     lv_obj_set_height(shell.clock_prefix, LV_SIZE_CONTENT);
-    shell.battery = flat(shell.header, 610, 15, 63, 35);
-    lv_obj_set_style_border_color(shell.battery, lv_color_hex(0x555555), 0);
-    lv_obj_set_style_bg_color(shell.battery, lv_color_hex(0xffffff), 0);
-    lv_obj_set_style_radius(shell.battery, LV_RADIUS_CIRCLE, 0);
-    shell.percent = centered_label(shell.battery, "", 2, 0, 56, ui_font_small());
-    lv_obj_center(shell.percent);
-    shell.flash = icon_create(shell.header, &ui_icon_status_flash, 644, 16);
+    shell.battery = flat(shell.header, 603, 16, STATUS_BATTERY_WIDTH, STATUS_BATTERY_HEIGHT);
+    ui_shell_battery_init(shell.battery, &shell.battery_state, false);
     shell.bluetooth = icon_create(shell.header, &ui_icon_bt_disconnected, 0, 18);
     shell.wifi = icon_create(shell.header, &ui_icon_wifi_disconnected, 0, 18);
     shell.wifi_signal = flat(shell.header, 0, 0, 1, 1);
@@ -1123,13 +1145,12 @@ static void shell_scale_layout(void)
     shell_font_select(false);
     lv_obj_set_height(shell.header, epd_ui_px(64));
     lv_obj_set_style_text_font(shell.clock, shell.clock_font ? shell.clock_font : ui_font_body(), 0);
-    lv_obj_set_x(shell.clock, epd_ui_px(5) + 5);
+    lv_obj_set_x(shell.clock, epd_ui_px(16));
     lv_obj_set_height(shell.clock, LV_SIZE_CONTENT);
     lv_obj_set_y(shell.battery, (epd_ui_px(64) - epd_ui_px(STATUS_BATTERY_HEIGHT)) / 2);
     const lv_font_t *status_font = shell.status_font ? shell.status_font : ui_font_caption();
-    ui_shell_battery_layout(shell.battery, shell.percent, ui_font_small(),
-                           epd_ui_px(STATUS_BATTERY_WIDTH), epd_ui_px(STATUS_BATTERY_HEIGHT),
-                           epd_ui_px(6));
+    ui_shell_battery_layout(shell.battery, &shell.battery_state, ui_font_small(),
+                            epd_ui_px(STATUS_BATTERY_WIDTH), epd_ui_px(STATUS_BATTERY_HEIGHT));
     lv_obj_set_style_text_font(shell.headset_percent, status_font, 0);
     lv_obj_set_height(shell.headset_percent, LV_SIZE_CONTENT);
     for (unsigned i = 0; i < NOTICE_COUNT; ++i)

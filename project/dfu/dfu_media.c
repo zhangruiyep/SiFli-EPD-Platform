@@ -21,7 +21,8 @@
 #define SD_DETECT_MASK (1u << (SD_DETECT_PIN % 32))
 #define SD_SECTOR_SIZE 512u
 #define SD_IDENT_HZ 400000u
-#define SD_TRANSFER_HZ 24000000u
+#define SD_DEFAULT_HZ 25000000u
+#define SD_TRANSFER_HZ 48000000u
 #define SD_CMD_MS 100u
 #define SD_DATA_MS 600u
 #define SD_POWERUP_MS 1500u
@@ -72,8 +73,8 @@ static DMA_HandleTypeDef sd_dma = {
         .PeriphDataAlignment = DMA_PDATAALIGN_WORD,
         .MemDataAlignment = DMA_MDATAALIGN_WORD,
         .Mode = DMA_NORMAL,
-        .Priority = DMA_PRIORITY_MEDIUM,
-        .BurstSize = 1,
+        .Priority = DMA_PRIORITY_HIGH,
+        .BurstSize = 0,
     },
 };
 
@@ -266,6 +267,41 @@ static bool sd_read_csd(bool *write_protected)
     return true;
 }
 
+static bool sd_switch_highspeed(void)
+{
+    _Alignas(32) uint32_t status_words[64 / sizeof(uint32_t)];
+    uint8_t *status = (uint8_t *)status_words;
+    uint32_t fifo = (uint32_t)&SD_HOST->FIFO;
+    uint32_t memory = (uint32_t)status_words;
+
+    HAL_SDMMC_CLR_DATA_CTRL(SD_HOST);
+    HAL_SDMMC_SET_TIMEOUT(SD_HOST, sd_clock / 2u);
+    HAL_SDMMC_SET_DATALEN(SD_HOST, 64u);
+    HAL_SDMMC_SET_DATA_CTRL(SD_HOST, 64u, HAL_SDMMC_DATA_CARD2HOST, bus_width, HAL_SDMMC_DATA_BLOCK_MODE);
+    sd_dma.Init.Direction = DMA_PERIPH_TO_MEMORY;
+    SCB_InvalidateDCache_by_Addr(status_words, 64u);
+    if (HAL_DMA_Init(&sd_dma) != HAL_OK ||
+        HAL_DMA_Start(&sd_dma, fifo, memory, 64u / sizeof(uint32_t)) != HAL_OK)
+    {
+        HAL_SDMMC_CLR_DATA_CTRL(SD_HOST);
+        return false;
+    }
+    HAL_SDMMC_SET_DATA_START(SD_HOST, 1);
+
+    bool ok = sd_r1(6, 0x80FFFFF1u);
+    if (ok)
+        ok = sd_wait(SD_SR_DATA_DONE, SD_DATA_ERRORS, 0, SD_DATA_MS) == HAL_OK;
+    if (ok)
+        ok = HAL_DMA_PollForTransfer(&sd_dma, HAL_DMA_FULL_TRANSFER, SD_CMD_MS) == HAL_OK;
+    if (!ok)
+        (void)HAL_DMA_Abort(&sd_dma);
+    SCB_InvalidateDCache_by_Addr(status_words, 64u);
+    if (ok)
+        ok = sd_wait(0, SD_DATA_ERRORS, SD_SR_DATA_BUSY, SD_CMD_MS) == HAL_OK;
+    HAL_SDMMC_CLR_DATA_CTRL(SD_HOST);
+    return ok && (status[16] & 0x0Fu) == 1u;
+}
+
 static bool sd_identify(bool *write_protected)
 {
     uint32_t response[4];
@@ -308,11 +344,13 @@ static bool sd_identify(bool *write_protected)
     if (!block_addressed && !sd_r1(16, SD_SECTOR_SIZE))
         return false;
 
-    /* All four data lines are routed. Use default-speed SD timing. */
+    /* All four data lines are routed. Negotiate SD High-Speed (48 MHz) by default. */
+    bus_width = HAL_SDMMC_WIRE_SINGLE;
+    bool high_speed = block_addressed && sd_switch_highspeed();
     if (!sd_app_command(relative_address) || !sd_r1(6, 2))
         return false;
     bus_width = HAL_SDMMC_WIRE_QLINE;
-    sd_set_clock(SD_TRANSFER_HZ);
+    sd_set_clock(high_speed ? SD_TRANSFER_HZ : SD_DEFAULT_HZ);
     return true;
 }
 

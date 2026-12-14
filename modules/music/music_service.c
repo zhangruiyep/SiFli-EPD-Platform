@@ -8,6 +8,7 @@
 #include "music_service.h"
 #include "music_backend_sdk.h"
 #include "music_cover.h"
+#include "music_lyrics.h"
 #include "music_store.h"
 #include "platform/epd_sound.h"
 #include <audio_server.h>
@@ -49,6 +50,8 @@ static uint32_t scan_dir_rev, scan_dir_session;
 static bool scan_dir_card;
 static music_library_scan_t *scan;
 static music_metadata_t metadata;
+static music_lyrics_t track_lyrics;
+static uint32_t track_lyrics_id;
 static music_snapshot_t published, working;
 static uint32_t card_session;
 static uint32_t tf_release_id, tf_release_ack;
@@ -109,18 +112,113 @@ static void publish(void)
     working.list_loading = scan != NULL;
     lock();
     bool changed = false;
+    bool notify_ui = false;
     if (memcmp(&working, &published, sizeof(working))) {
         uint32_t saved_pos = working.position_seconds;
+        uint32_t saved_ms = working.position_ms;
+        int32_t saved_lrc = working.lyric_index;
         working.position_seconds = published.position_seconds;
+        working.position_ms = published.position_ms;
+        working.lyric_index = published.lyric_index;
         bool non_pos_changed = memcmp(&working, &published, sizeof(working)) != 0;
         working.position_seconds = saved_pos;
+        working.position_ms = saved_ms;
+        working.lyric_index = saved_lrc;
+        bool sec_changed = saved_pos != published.position_seconds;
+        bool lrc_changed = saved_lrc != published.lyric_index;
         working.revision = published.revision + 1;
         if (non_pos_changed) working.content_revision = published.content_revision + 1;
         published = working;
         changed = true;
+        notify_ui = non_pos_changed || sec_changed || (ui_active && lrc_changed);
     }
-    if (changed && worker) epd_service_ui_request(worker, 0);
+    if (changed && notify_ui && worker) epd_service_ui_request(worker, 0);
     unlock();
+}
+
+static void lyrics_set(uint32_t track_id, music_lyrics_t *loaded)
+{
+    music_lyrics_t old;
+    lock();
+    old = track_lyrics;
+    if (loaded && loaded->count > 0) {
+        track_lyrics = *loaded;
+        track_lyrics_id = track_id;
+        memset(loaded, 0, sizeof(*loaded));
+    } else {
+        memset(&track_lyrics, 0, sizeof(track_lyrics));
+        track_lyrics_id = 0;
+    }
+    ++working.lyrics_revision;
+    working.has_lyrics = track_lyrics.count > 0;
+    working.lyrics_timed = track_lyrics.timed;
+    working.lyric_count = (uint32_t)track_lyrics.count;
+    working.lyric_index = track_lyrics.count ? music_lyrics_index_at(&track_lyrics, working.position_ms) : -1;
+    unlock();
+    music_lyrics_free(&old);
+}
+
+static void lyrics_load_for_item(uint32_t track_id, const char *path)
+{
+    if (!track_id || !path || !*path) {
+        lyrics_set(0, NULL);
+        return;
+    }
+    music_lyrics_t loaded = {0};
+    bool ok = music_lyrics_load_for_track(&loaded, path);
+    lyrics_set(track_id, ok ? &loaded : NULL);
+    music_lyrics_free(&loaded);
+}
+
+static int32_t lyrics_index_for(uint32_t track_id, uint32_t position_ms)
+{
+    int32_t idx = -1;
+    lock();
+    if (track_id && track_lyrics_id == track_id && track_lyrics.count > 0)
+        idx = music_lyrics_index_at(&track_lyrics, position_ms);
+    unlock();
+    return idx;
+}
+
+static bool lyrics_fill_window_locked(uint32_t track_id, int32_t center, music_lyric_window_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->active = -1;
+    if (!track_id || track_lyrics_id != track_id || track_lyrics.count == 0) return false;
+    out->track_id = track_id;
+    out->revision = published.lyrics_revision;
+    out->count = (uint32_t)track_lyrics.count;
+    out->active = center;
+    out->has_lyrics = true;
+    out->timed = track_lyrics.timed;
+    for (unsigned slot = 0; slot < MUSIC_LYRIC_WINDOW; ++slot) {
+        int32_t idx = center + (int32_t)slot - 2;
+        if (idx >= 0 && (size_t)idx < track_lyrics.count)
+            text_copy(out->lines[slot], sizeof(out->lines[slot]), music_lyrics_line_text(&track_lyrics, (size_t)idx));
+    }
+    return true;
+}
+
+bool music_lyrics_read_window(uint32_t track_id, int32_t center_index, music_lyric_window_t *out)
+{
+    if (!out) return false;
+    if (!initialized) { memset(out, 0, sizeof(*out)); out->active = -1; return false; }
+    lock();
+    bool ok = lyrics_fill_window_locked(track_id, center_index, out);
+    unlock();
+    return ok;
+}
+
+bool music_lyrics_read_window_at(uint32_t track_id, uint32_t position_ms, music_lyric_window_t *out)
+{
+    if (!out) return false;
+    if (!initialized) { memset(out, 0, sizeof(*out)); out->active = -1; return false; }
+    lock();
+    int32_t idx = (track_id && track_lyrics_id == track_id && track_lyrics.count > 0)
+        ? music_lyrics_index_at(&track_lyrics, position_ms) : -1;
+    bool ok = lyrics_fill_window_locked(track_id, idx, out);
+    unlock();
+    return ok;
 }
 
 void music_service_init(void)
@@ -594,11 +692,12 @@ static bool close_track(bool preserve)
 static void clear_current(void)
 {
     music_cover_request(0, NULL, NULL);
+    lyrics_set(0, NULL);
     working.current_id = 0;
     working.title[0] = working.current_path[0] = working.artist[0] = working.album[0] = 0;
     working.format[0] = 0;
     working.sample_rate = working.channels = working.bits_per_sample = 0;
-    working.position_seconds = working.duration_seconds = 0;
+    working.position_seconds = working.position_ms = working.duration_seconds = 0;
     working.can_seek = false;
     working.duration_estimated = false;
 }
@@ -648,6 +747,7 @@ static bool open_current(bool play, bool restore_position)
     if (!item) return false;
     if (!close_track(false)) { backend_result(); return false; }
     music_cover_request(0, NULL, NULL);
+    lyrics_set(0, NULL);
     text_copy(working.current_path, sizeof(working.current_path), item->path);
     text_copy(working.title, sizeof(working.title), basename_of(item->path));
     working.artist[0] = working.album[0] = 0;
@@ -706,6 +806,9 @@ static bool open_current(bool play, bool restore_position)
         return false;
     }
     music_cover_request(item->id, metadata.path, metadata.cover_path);
+    working.position_ms = (uint32_t)(restore_position ? store.queue.position_ms : 0u);
+    working.position_seconds = working.position_ms / 1000u;
+    lyrics_load_for_item(item->id, item->path);
     dirty = true;
     return true;
 }
@@ -1041,7 +1144,9 @@ static void update_track(void)
     if (value.position_ms != store.queue.position_ms) {
         lock(); flush_ready = false; unlock();
     }
+    working.position_ms = (uint32_t)value.position_ms;
     working.position_seconds = (uint32_t)(value.position_ms / 1000);
+    working.lyric_index = lyrics_index_for(working.current_id, working.position_ms);
     working.duration_seconds = (uint32_t)(value.duration_ms / 1000);
     working.duration_estimated = value.duration_estimated;
     if (metadata.duration_ms && !metadata.duration_estimated) {
@@ -1254,9 +1359,11 @@ static void run(epd_service_t *service)
     const music_queue_entry_t *item = music_queue_current(&store.queue);
     if (item) {
         working.current_id = item->id;
+        working.position_ms = (uint32_t)store.queue.position_ms;
         working.position_seconds = (uint32_t)(store.queue.position_ms / 1000);
         text_copy(working.current_path, sizeof(working.current_path), item->path);
         text_copy(working.title, sizeof(working.title), basename_of(item->path));
+        lyrics_load_for_item(item->id, item->path);
     }
     text_copy(working.directory, sizeof(working.directory), store.directory && *store.directory ?
               store.directory : (storage_available(STORAGE_SD) ? STORAGE_SD_ROOT : STORAGE_FLASH_ROOT));
@@ -1391,6 +1498,7 @@ static void run(epd_service_t *service)
     backend = NULL;
     unlock();
     music_backend_destroy(old);
+    lyrics_set(0, NULL);
     music_metadata_free(&metadata);
     dir_cache_clear(false);
     music_library_free(&library);
@@ -1518,11 +1626,13 @@ static int music_command(int argc, char **argv)
         snprintf(fmt, sizeof(fmt), "%s", published.format);
         snprintf(path, sizeof(path), "%s", published.current_path);
         unlock();
-        rt_kprintf("music state=%s playing=%u ready=%u seek=%u fmt=%s rate=%lu ch=%u pos=%lu dur=%lu err=%u detail=%d vol=%u mode=%u path=%s\n",
+        rt_kprintf("music state=%s playing=%u ready=%u seek=%u fmt=%s rate=%lu ch=%u pos=%lu dur=%lu err=%u detail=%d vol=%u mode=%u lyrics=%u/%lu@%ld path=%s\n",
             music_state_name(st), (unsigned)playing, (unsigned)ready, (unsigned)can_seek,
             fmt[0] ? fmt : "-", (unsigned long)rate, ch,
             (unsigned long)pos, (unsigned long)dur,
-            (unsigned)res, detail, volume, mode, path[0] ? path : "-");
+            (unsigned)res, detail, volume, mode,
+            (unsigned)published.has_lyrics, (unsigned long)published.lyric_count, (long)published.lyric_index,
+            path[0] ? path : "-");
         return RT_EOK;
     }
     music_command_t cmd;

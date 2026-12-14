@@ -274,9 +274,9 @@ static inline EPD_GRAY_HOT int32_t epd_gray_direct_l8_native(uint8_t *mixed,
 }
 
 /* Direct portrait L8 -> panel (y, 683-x) merge into mixed[] (skips prepared_pixels).
- * 32x32 cache-line-aligned tiling with tx outer / ty inner keeps source reads at 100%
- * cache-line utilization and sweeps mixed[] linearly with zero function calls. */
-#define EPD_GRAY_DIRECT_W 32u
+ * 16x32 tiling keeps epic_task stack usage compact (512 B) while sweeping mixed[]
+ * linearly across 32-pixel vertical spans with zero function calls. */
+#define EPD_GRAY_DIRECT_W 16u
 #define EPD_GRAY_DIRECT_H 32u
 static inline EPD_GRAY_HOT int32_t epd_gray_direct_l8_portrait(uint8_t *mixed,
     epd_gray_dirty_t *dirty, uint8_t *coverage, epd_gray_dirty_t *cov_dirty,

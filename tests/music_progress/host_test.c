@@ -152,6 +152,12 @@ music_model_result_t music_library_import_m3u8(const char *path, music_queue_t *
 music_model_result_t music_library_export_m3u8(const char *path, const music_queue_t *q)
 { (void)path; (void)q; return MUSIC_MODEL_OK; }
 #include "lifecycle_fixture.h"
+static void lyrics_set(uint32_t id, music_lyrics_t *loaded)
+{ (void)id; (void)loaded; working.has_lyrics = false; working.lyric_count = 0; working.lyric_index = -1; }
+static void lyrics_load_for_item(uint32_t id, const char *path)
+{ (void)id; (void)path; lyrics_set(0, NULL); }
+static int32_t lyrics_index_for(uint32_t id, uint32_t pos_ms)
+{ (void)id; (void)pos_ms; return -1; }
 static void check_save_context(void)
 { if(test_cleanup_holds) CHECK(test_cleanup_context==2); }
 #include "service.inc"

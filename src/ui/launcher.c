@@ -78,6 +78,7 @@ lv_ext_str_id_t page_title_id(ui_page_id_t page)
     case UI_PAGE_SOUND_TONE: return sound_tone_title_id();
     case UI_PAGE_UI_SCALE: return LV_EXT_STR_ID(settings_config_scale);
     case UI_PAGE_RESET_SETTINGS: return LV_EXT_STR_ID(settings_reset);
+    case UI_PAGE_FIRMWARE_UPDATE: return LV_EXT_STR_ID(settings_update);
     default: return LV_EXT_STR_ID(platform_title_home);
     }
 }
@@ -415,6 +416,7 @@ void popup_close(void)
     wallpaper_page_restore_focus();
     ui_ai_settings_restore_focus();
     ui_speech_settings_restore_focus();
+    ui_firmware_update_restore_focus();
     lock_settings_restore_focus();
     sound_page_restore_focus();
     reading_fonts_restore_focus();
@@ -610,7 +612,7 @@ static void page_create(void)
     if (id != UI_PAGE_HOME && id != UI_PAGE_LOCK)
         current->back_button = icon_button_create(screen, MARGIN,
                            BACK_BUTTON_Y,
-                           &ui_icon_back, NAV_BACK);
+                           &ui_icon_nav_back, NAV_BACK);
     page_header_layout();
 }
 

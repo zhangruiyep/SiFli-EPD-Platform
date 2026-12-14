@@ -24,7 +24,10 @@ bool board_sdcard_poweroff_ready(void)
     if (host && (sdcard_sdio_state(host) == SDCARD_SDIO_PENDING || host->bus_lock.owner ||
                  (hwp_sdmmc2->SR & (SD_SR_CMD_BUSY | SD_SR_DATA_BUSY)))) return false;
     if (host && host->card && rt_pin_read(EPD_SDCARD_DETECT_PIN) == PIN_LOW)
+    {
+        if (board_pm_tf_is_silent_powered_off()) return true;
         return HAL_GPIO_ReadPin(hwp_gpio1, 49) == GPIO_PIN_SET;
+    }
 #endif
     return true;
 }

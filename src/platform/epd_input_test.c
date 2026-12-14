@@ -241,6 +241,13 @@ void epd_input_test_process_keys(void)
     rt_base_t level = rt_hw_interrupt_disable();
     bool blocked = count != 0;
     rt_hw_interrupt_enable(level);
+    if (ready && pointers[0].input) {
+        lv_timer_t *timer = lv_indev_get_read_timer(pointers[0].input);
+        if (timer) {
+            if (blocked || phase != IDLE) lv_timer_resume(timer);
+            else lv_timer_pause(timer);
+        }
+    }
     if (blocked || settling) epd_input_clear();
     else epd_input_process();
     settling = false;

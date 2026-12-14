@@ -24,11 +24,10 @@
 #define LOCK_CLOCK_SIZE ((unsigned)epd_ui_px(180))
 #define LOCK_CLOCK_MIN_SIZE 64u
 
-extern const lv_image_dsc_t ui_icon_flash;
-
 typedef struct
 {
-    lv_obj_t *date, *clock, *battery, *percent, *flash, *summaries;
+    lv_obj_t *date, *clock, *battery, *summaries;
+    ui_shell_battery_t battery_state;
     lv_obj_t *unlock, *slide_label;
     lv_obj_t *summary_icons[LOCK_SUMMARY_COUNT], *summary_labels[LOCK_SUMMARY_COUNT];
     lv_font_t *clock_font, *clock_fallback;
@@ -376,10 +375,8 @@ static void lock_layout(lock_state_t *lock)
     lv_obj_set_size(lock->clock, LOCK_CLOCK_WIDTH, LOCK_CLOCK_HEIGHT);
 
     lv_obj_set_y(lock->battery, battery_y);
-    ui_shell_battery_layout(lock->battery, lock->percent, ui_font_title(),
-                           epd_ui_px(91), epd_ui_px(51), epd_ui_px(8));
-    lv_obj_set_y(lock->flash, battery_y);
-    lv_obj_set_size(lock->flash, epd_ui_px(50), epd_ui_px(50));
+    ui_shell_battery_layout(lock->battery, &lock->battery_state, ui_font_title(),
+                            epd_ui_px(100), epd_ui_px(48));
 
     /* Option A Summary Card (#EEEEEE + 1px #666666, R=24) */
     lv_obj_set_pos(lock->summaries, epd_ui_px(24), summary_y);
@@ -434,12 +431,9 @@ static void lock_status(lock_state_t *lock)
     else snprintf(date, sizeof(date), "---- -- --");
     text_update(lock->date, date);
     text_update(lock->slide_label, epd_get_str(shell_slide_unlock));
-    ui_shell_battery_text(lock->percent, snapshot.battery_percent);
-    int group_width = epd_ui_px(snapshot.charging ? 149 : 91);
-    int x = (WIDTH - group_width + 1) / 2;
+    ui_shell_battery_update(lock->battery, &lock->battery_state, snapshot.battery_percent, snapshot.charging);
+    int x = (WIDTH - epd_ui_px(100) + 1) / 2;
     lv_obj_set_x(lock->battery, x);
-    lv_obj_set_x(lock->flash, x + epd_ui_px(99));
-    object_visible(lock->flash, snapshot.charging);
     epd_refresh_status_end();
     lock->locale_revision = epd_locale_revision();
     lock->status_tick = lv_tick_get();
@@ -515,14 +509,9 @@ void lock_create(lv_obj_t *screen)
     lv_obj_set_style_text_letter_space(lock->clock, 0, 0);
     lv_obj_set_height(lock->clock, LOCK_CLOCK_HEIGHT);
 
-    lock->battery = panel_create(screen, 0, 527, 91, 51);
+    lock->battery = panel_create(screen, 0, 527, 100, 48);
     lv_obj_remove_flag(lock->battery, LV_OBJ_FLAG_CLICKABLE);
-    lock->percent = centered_label(lock->battery, "", 3, 4, 78, ui_font_title());
-    lv_obj_set_height(lock->percent, ui_font_title()->line_height);
-    lv_obj_center(lock->percent);
-    lock->flash = icon_create(screen, &ui_icon_flash, 0, 527);
-    lv_obj_set_size(lock->flash, 50, 50);
-    lv_image_set_inner_align(lock->flash, LV_IMAGE_ALIGN_CONTAIN);
+    ui_shell_battery_init(lock->battery, &lock->battery_state, true);
 
     lock->summaries = panel_create(screen, 24, 672, 637, 308);
     lv_obj_remove_flag(lock->summaries, LV_OBJ_FLAG_CLICKABLE);
